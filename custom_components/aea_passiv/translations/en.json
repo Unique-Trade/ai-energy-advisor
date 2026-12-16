@@ -1,0 +1,11 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Enable AEA passive collection",
+        "description": "Read HSEM diagnostics and selected Home Assistant states, and write a separate local archive. No energy controls are exposed."
+      }
+    },
+    "abort": {"already_configured": "The local collector is already configured."}
+  }
+}

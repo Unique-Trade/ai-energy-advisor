@@ -1,0 +1,11 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Aktivér passiv AEA-opsamling",
+        "description": "Læser HSEM-diagnostik og udvalgte Home Assistant-tilstande og skriver til et separat lokalt arkiv. Tilføjer ingen energistyring."
+      }
+    },
+    "abort": {"already_configured": "Den lokale opsamler er allerede konfigureret."}
+  }
+}
