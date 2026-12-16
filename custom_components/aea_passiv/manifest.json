@@ -1,0 +1,12 @@
+{
+  "domain": "aea_passiv",
+  "name": "AEA Passiv",
+  "after_dependencies": ["backup", "hsem"],
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": [],
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "requirements": [],
+  "version": "0.1.0"
+}

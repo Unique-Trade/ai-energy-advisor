@@ -1,0 +1,295 @@
+import asyncio
+from collections import Counter
+import io
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sqlite3
+import sys
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+from custom_components.aea_passiv import archive
+from custom_components.aea_passiv.collector import Collector, MAX_PENDING, material_change
+from custom_components.aea_passiv.const import APPLIER, DOMAIN, HEARTBEAT, SITE
+from custom_components.aea_passiv.quality import Measurements, expected_prices, price_state, reading
+from custom_components.aea_passiv.store import Store
+from verify_aea_backup import backup_check
+
+UTC = timezone.utc
+T = datetime(2026, 12, 16, 9, tzinfo=UTC)
+ZONE = ZoneInfo("Europe/Copenhagen")
+
+
+def state(key, value="1", at=T, attributes=None, reported=None, context="ctx"):
+    return SimpleNamespace(
+        entity_id=key, state=value, attributes=attributes or {}, last_updated=at,
+        last_reported=reported or at, context=SimpleNamespace(id=context, parent_id=None),
+    )
+
+
+def native(now=T):
+    return {"hsem_version": "test", "dump_timestamp": now.isoformat(),
+            "planner_input": {"now_iso": (now - timedelta(seconds=3)).isoformat(), "battery_limit": 8},
+            "planner_output": {"slots": [{"recommendation": "wait"}]},
+            "apply_result": {"overall_status": "skipped"}}
+
+
+def read_db(store, query, args=()):
+    with store.connect(write=False) as db:
+        return db.execute(query, args).fetchall()
+
+
+class DbCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / "aea_passiv" / "archive.sqlite3", min_free=0)
+        self.store.initialize()
+
+    def test_native_dedup_without_raw_diagnostic_copy(self):
+        record = native()
+        self.store.record([("plan", T.isoformat(), {"trigger": "quarter", "diagnostic": record})])
+        record["dump_timestamp"] = (T + timedelta(seconds=1)).isoformat()
+        self.store.record([("plan", T.isoformat(), {"trigger": "applier", "diagnostic": record})])
+        plan, = read_db(self.store, "SELECT id FROM plan")
+        with self.store.connect(write=False) as db:
+            detailed = archive.describe_plan(db, plan[0])
+            self.assertEqual(detailed["native_input"], record["planner_input"])
+            self.assertEqual(detailed["native_output"], record["planner_output"])
+        self.assertEqual(read_db(self.store, "SELECT count(*) FROM observation"), [(1,)])
+
+    def test_source_data_dedup_and_no_causal_fill(self):
+        src = {"source": "synthetic", "topic": "published_buy_today",
+               "observed_at": T.isoformat(), "values": [{"price": 0}],
+               "availability": "available", "unit": "DKK/kWh"}
+        self.store.record([("source", T.isoformat(), src)])
+        src["observed_at"] = (T + timedelta(seconds=10)).isoformat()
+        self.store.record([("source", src["observed_at"], src)])
+        self.assertEqual(read_db(self.store, "SELECT count(*) FROM source_version"), [(1,)])
+        self.assertEqual(read_db(self.store, "SELECT count(*) FROM observation"), [(1,)])
+        self.assertEqual(read_db(self.store, "SELECT count(*) FROM blob"), [(3,)])
+        with self.store.connect(write=False) as db:
+            self.assertEqual(archive.plan_sources(db, SITE, archive.utc((T - timedelta(seconds=1)).isoformat())), {})
+
+    def test_returning_source_version_as_of(self):
+        src = {"source": "synthetic", "topic": "published_buy_today",
+               "availability": "available", "unit": "DKK/kWh"}
+        for i, price in enumerate((0, 1, 0)):
+            when = (T + timedelta(minutes=i)).isoformat()
+            self.store.record([("source", when, {**src, "observed_at": when,
+                                                 "values": [{"price": price}]})])
+        self.assertEqual(read_db(self.store, "SELECT count(*) FROM source_version"), [(2,)])
+        with self.store.connect(write=False) as db:
+            latest = archive.plan_sources(db, SITE, archive.utc(when))["published_buy_today"]
+            meta = archive.get(db, latest["version_id"])
+            self.assertEqual(archive.get(db, meta["series_id"]), [{"price": 0}])
+            self.assertEqual(latest["matched_observed_at"], archive.utc(when))
+
+    def test_persistent_distinct_quarter_and_extra_budget(self):
+        day = "2026-12-16"
+        self.assertTrue(self.store.reserve_capture(T, "quarter", day))
+        self.assertTrue(self.store.reserve_capture(T, "event", day))
+        self.assertFalse(Store(self.store.path, min_free=0).reserve_capture(T, "event", day))
+        for i in range(1, 12):
+            self.assertTrue(self.store.reserve_capture(T + i * timedelta(minutes=15), "event", day))
+        self.assertFalse(self.store.reserve_capture(T + timedelta(hours=4), "event", day))
+        self.assertTrue(self.store.reserve_capture(T + timedelta(days=1), "event", "2026-12-17"))
+
+    def test_refuses_unknown_schema_and_small_disk(self):
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("PRAGMA user_version=9")
+        with self.assertRaisesRegex(ValueError, "schema"):
+            self.store.initialize()
+        with self.assertRaisesRegex(OSError, "free"):
+            Store(self.store.path, min_free=10**30).initialize()
+
+    def test_backup_verifier_exact_member_and_real_sqlite(self):
+        record = native()
+        self.store.record([("plan", T.isoformat(), {"trigger": "quarter", "diagnostic": record})])
+        plan_id = read_db(self.store, "SELECT id FROM plan")[0][0]
+        inner = io.BytesIO()
+        with tarfile.open(fileobj=inner, mode="w:gz") as config:
+            config.add(self.store.path, arcname="./data/aea_passiv/archive.sqlite3")
+        p = Path(self.temp.name) / "test.tar"
+        with tarfile.open(p, "w") as outer:
+            data = inner.getvalue()
+            member = tarfile.TarInfo("./homeassistant.tar.gz")
+            member.size = len(data)
+            outer.addfile(member, io.BytesIO(data))
+        verified = backup_check(p, plan_id)
+        self.assertEqual(verified["integrity"], "ok")
+        self.assertEqual(verified["plan_count"], 1)
+        self.assertTrue(verified["expected_plan_found"])
+
+
+class QualityCase(unittest.TestCase):
+    def test_measurement_distinctions(self):
+        self.assertEqual(reading(None, T)[1], "entity_missing")
+        self.assertEqual(reading(state("a", "unavailable"), T)[1], "source_unavailable")
+        self.assertEqual(reading(state("a", "unknown"), T)[1], "value_unknown")
+        self.assertEqual(reading(state("a", "nonsense"), T)[1], "invalid_value")
+        before = T - timedelta(minutes=8)
+        self.assertEqual(reading(state("a", "0", at=before, reported=T), T)[1], "fresh_unchanged_report")
+        self.assertEqual(reading(state("a", "0", at=before), T)[1], "stale_report")
+        self.assertEqual(reading(state("a"), T)[1], "fresh_report")
+        no_report = state("a")
+        no_report.last_reported = None
+        self.assertEqual(reading(no_report, T)[1], "report_time_unknown")
+
+    def test_price_release_errors_and_dst(self):
+        topic = "published_buy_tomorrow"
+        self.assertEqual(price_state(topic, "off", [], T, ZONE.key), "not_yet_published")
+        self.assertEqual(price_state(topic, "off", [], T + timedelta(hours=5), ZONE.key),
+                         "publication_unconfirmed_after_window")
+        self.assertEqual(price_state(topic, "on", [], T, ZONE.key), "data_error")
+        self.assertEqual(price_state(topic, "off", [], T, ZONE.key, malformed=True), "data_error")
+        self.assertEqual(price_state(topic, "unavailable", [], T, ZONE.key), "source_unavailable")
+        for day, size in (("2026-03-29", 92), ("2026-10-25", 100), ("2026-12-16", 96)):
+            with self.subTest(day=day):
+                at = datetime.fromisoformat(day + "T12:00:00+00:00")
+                expected = expected_prices(at.date(), ZONE)
+                self.assertEqual(len(expected), size)
+                items = [{"start": s.isoformat(), "end": (s + timedelta(minutes=15)).isoformat(),
+                          "price": -0.02} for s in expected]
+                self.assertEqual(price_state("published_buy_today", "1", items, at, ZONE.key), "available")
+                self.assertEqual(price_state("published_buy_today", "1", items[:-1], at, ZONE.key), "data_error")
+
+    def test_measurements_do_not_invent_missing_ticks(self):
+        w = Measurements()
+        self.assertIsNone(w.sample(T + timedelta(minutes=13), lambda _: None))
+        result = w.sample(T + timedelta(minutes=15), lambda _: None)
+        self.assertEqual(len(result["rows"]), 1)
+        self.assertEqual(result["rows"][0][0], 780)
+        self.assertEqual(result["rows"][0][1][0][1], "entity_missing")
+
+    def test_material_uses_only_shared_utc_slots(self):
+        def old_values(count):
+            return [{"start": (T + timedelta(minutes=15*i)).isoformat(), "recommendation": "wait",
+                     "batteries_charged_kwh": 0, "batteries_discharged_kwh": 0} for i in range(count)]
+        series = old_values(8)
+        changed = old_values(8)
+        changed[2]["recommendation"] = changed[3]["recommendation"] = "discharge"
+        x = lambda s: state("mode", attributes={"hourly_recommendations": s})
+        self.assertFalse(material_change(x(series), x(series[1:]), T))
+        self.assertTrue(material_change(x(series), x(changed), T))
+
+
+class AsyncCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / "archive.sqlite3", min_free=0)
+        self.store.initialize()
+
+    async def test_applier_snapshot_and_backup_gate(self):
+        async def diag():
+            return native()
+
+        c = Collector(self.store, asyncio.to_thread, lambda k: None, diag, ZONE.key, lambda: T)
+        worker = asyncio.create_task(c.run())
+        await c.pause_backup()
+        row = state(APPLIER, "ok", attributes={
+            "last_apply_details": [{"entity_id": "number.master_maximum_discharging_power",
+                                    "status": "ok", "attempts": 1, "desired": 0, "actual": 0}],
+        })
+        c.applier(None, row, T)
+        await asyncio.sleep(.02)
+        self.assertEqual(read_db(self.store, "SELECT count(*) FROM observation"), [(0,)])
+        self.assertFalse(self.store.path.with_name(self.store.path.name + "-journal").exists())
+        c.resume_backup()
+        c.stop()
+        await asyncio.wait_for(worker, 3)
+        with self.store.connect(write=False) as db:
+            point_id, = db.execute("SELECT point_id FROM observation WHERE kind='applier_detail'").fetchone()
+            observed = archive.get(db, point_id)
+        self.assertEqual(observed["confirmation"], "confirmed_by_applier_readback")
+        self.assertIsNone(observed["plan_id"])
+        self.assertEqual(observed["plan_link_status"], "unconfirmed")
+
+    async def test_oversubscribed_queue_prioritizes_applier(self):
+        c = Collector(self.store, asyncio.to_thread, lambda k: None, None, ZONE.key, lambda: T)
+        for i in range(MAX_PENDING):
+            self.assertTrue(c.enqueue("source", T, {"i": i}))
+        self.assertTrue(c.enqueue("applier", T, {}, priority=True))
+        self.assertEqual(len(c.queue), MAX_PENDING)
+        self.assertEqual(c.queue[-1][0], "applier")
+        self.assertEqual(c.losses, Counter({"queue_evicted": 1}))
+
+    async def test_retry_transient_sqlite_lock(self):
+        c = Collector(self.store, asyncio.to_thread, lambda k: None, None, ZONE.key, lambda: T)
+        attempts = 0
+        record = self.store.record
+
+        def busy_once(items):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise sqlite3.OperationalError("database is locked")
+            record(items)
+
+        with patch.object(self.store, "record", busy_once):
+            await c.flush([("probe", T.isoformat(), {"case": 1})])
+        self.assertEqual(attempts, 2)
+        self.assertEqual(read_db(self.store, "SELECT count(*) FROM observation"), [(1,)])
+
+
+class AdapterCase(unittest.IsolatedAsyncioTestCase):
+    async def test_config_entry_and_backup_platform_lifecycle_without_ha_runtime(self):
+        """Contract double for HA APIs. No live-HA claim is made by this test."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        hooks, calls = [], []
+
+        def subscribe(hass, fn_or_entities, fn=None, **kw):
+            callback = fn if callable(fn) else fn_or_entities
+            token = [callback, False]
+            hooks.append(token)
+            return lambda: token.__setitem__(1, True)
+
+        async def call(domain, action, data, **flags):
+            calls.append((domain, action, data, flags))
+            return native(datetime.now(UTC))
+
+        module_stub = {
+            "homeassistant.core": SimpleNamespace(callback=lambda f: f),
+            "homeassistant.exceptions": SimpleNamespace(ConfigEntryNotReady=ValueError),
+            "homeassistant.helpers.event": SimpleNamespace(
+                async_track_state_change_event=subscribe, async_track_time_interval=subscribe,
+                async_track_utc_time_change=subscribe,
+            ),
+        }
+        with patch.dict(sys.modules, module_stub):
+            from custom_components.aea_passiv import async_setup_entry, async_unload_entry
+            from custom_components.aea_passiv import backup
+            hass = SimpleNamespace(
+                data={}, config=SimpleNamespace(path=lambda *p: str(Path(temp.name).joinpath(*p)),
+                                               time_zone=ZONE.key),
+                services=SimpleNamespace(has_service=lambda *p: True, async_call=call),
+                states=SimpleNamespace(get=lambda k: None), async_add_executor_job=asyncio.to_thread,
+            )
+            entry = SimpleNamespace(async_create_background_task=lambda h, c, n: asyncio.create_task(c))
+            self.assertTrue(await async_setup_entry(hass, entry))
+            runtime = hass.data[DOMAIN]
+            for _ in range(100):
+                if calls:
+                    break
+                await asyncio.sleep(.01)
+            self.assertEqual(calls, [
+                ("hsem", "export_diagnostics", {"write_file": False},
+                 {"blocking": True, "return_response": True}),
+            ])
+            await backup.async_pre_backup(hass)
+            self.assertFalse(runtime.collector.writable.is_set())
+            self.assertFalse(await async_unload_entry(hass, entry))
+            await backup.async_post_backup(hass)
+            self.assertTrue(await async_unload_entry(hass, entry))
+            self.assertNotIn(DOMAIN, hass.data)
+            self.assertEqual(sum(cancelled for _, cancelled in hooks), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

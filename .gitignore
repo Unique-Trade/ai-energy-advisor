@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local AEA databases, archives, and credentials
+*.sqlite
+*.sqlite3
+*.db
+*.tar
+*.tar.gz
+*.backup
+*.bak
+.env
+.env.*
