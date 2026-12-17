@@ -1,0 +1,47 @@
+[
+  {
+    "scenario_id": "winter-normal",
+    "provenance": "synthetic_test_only",
+    "schema_version": "aea_analysis/1",
+    "generated_at": "2026-12-17T17:00:00+01:00",
+    "horizon_end": "2026-12-18T17:00:00+01:00",
+    "quality": {"overall": "complete", "issues": [], "hsem_missing_inputs": [], "tomorrow_price_missing_hours": [], "hsem_warnings": []},
+    "measured": {"battery_soc": {"value": 46, "quality": "fresh_report", "report_age_s": 20}},
+    "ev": {"state": "off", "quality": "fresh_report"},
+    "forecasts": {"house_kwh_24h": 27.5, "pv_kwh_24h": 1.8, "source": "HSEM_plan_slots"},
+    "known_prices": {"currency": "DKK/kWh", "quality": "published", "low_window": {"start": "2026-12-18T02:00:00+01:00", "end": "2026-12-18T05:00:00+01:00", "average": 1.28}, "high_window": {"start": "2026-12-18T17:00:00+01:00", "end": "2026-12-18T20:00:00+01:00", "average": 3.05}},
+    "hsem_plan": {"summary": "HSEM planlægger netopladning i nattens billigste timer og batteriafladning i den dyre aftenperiode.", "charge_windows": [{"start": "2026-12-18T02:00:00+01:00", "end": "2026-12-18T05:00:00+01:00", "energy_kwh": 12}], "discharge_windows": [{"start": "2026-12-18T17:00:00+01:00", "end": "2026-12-18T20:00:00+01:00"}], "slots": []},
+    "ev_advice": {"quality": "no_charge_planned", "windows": []},
+    "facts": [{"id": "soc", "kind": "measured", "label": "Batteri", "value": "46 %"}, {"id": "pv", "kind": "forecast", "label": "Sol", "value": "1,8 kWh næste døgn"}, {"id": "load", "kind": "forecast", "label": "Husforbrug", "value": "27,5 kWh næste døgn"}, {"id": "hsem", "kind": "plan", "label": "HSEM plan", "value": "Billig natopladning og afladning i dyr aftenperiode"}, {"id": "prices", "kind": "known_price", "label": "Kendte priser", "value": "1,28 kr./kWh kl. 02–05; 3,05 kr./kWh kl. 17–20"}]
+  },
+  {
+    "scenario_id": "sun-ev-variable-price",
+    "provenance": "synthetic_test_only",
+    "schema_version": "aea_analysis/1",
+    "generated_at": "2026-06-02T15:15:00+02:00",
+    "horizon_end": "2026-06-03T15:15:00+02:00",
+    "quality": {"overall": "complete", "issues": [], "hsem_missing_inputs": [], "tomorrow_price_missing_hours": [], "hsem_warnings": []},
+    "measured": {"battery_soc": {"value": 64, "quality": "fresh_report", "report_age_s": 15}},
+    "ev": {"state": "off", "quality": "fresh_report"},
+    "forecasts": {"house_kwh_24h": 23.0, "pv_kwh_24h": 18.5, "source": "HSEM_plan_slots"},
+    "known_prices": {"currency": "DKK/kWh", "quality": "published", "windows": [{"start": "2026-06-03T01:00:00+02:00", "end": "2026-06-03T04:00:00+02:00", "average": 1.12}, {"start": "2026-06-03T18:00:00+02:00", "end": "2026-06-03T21:00:00+02:00", "average": 2.85}]},
+    "hsem_plan": {"summary": "HSEM forventer høj solproduktion midt på dagen og flytter batteriets opladning til soloverskuddet.", "charge_windows": [{"start": "2026-06-03T11:00:00+02:00", "end": "2026-06-03T14:00:00+02:00", "energy_kwh": 7}], "discharge_windows": [], "slots": []},
+    "ev_advice": {"source": "existing_dashboard_price_calculation", "assumption": "3 timer ved 11 kW", "quality": "illustrative_price_window", "windows": [{"start": "2026-06-03T01:00:00+02:00", "end": "2026-06-03T04:00:00+02:00", "power_kw": 11, "energy_from_grid_kwh": 33, "estimated_cost_dkk": 36.96, "price_basis": "published_hsem_input", "personalized_to_car_soc": false}]},
+    "facts": [{"id": "soc", "kind": "measured", "label": "Batteri", "value": "64 %"}, {"id": "pv", "kind": "forecast", "label": "Sol", "value": "18,5 kWh næste døgn"}, {"id": "load", "kind": "forecast", "label": "Husforbrug", "value": "23 kWh næste døgn"}, {"id": "hsem", "kind": "plan", "label": "HSEM plan", "value": "Forventer at lade batteriet med soloverskud"}, {"id": "ev", "kind": "calculation", "label": "Bilopladningseksempel", "value": "3 timer ved 11 kW; kendt prisvindue kl. 01–04 til anslået 36,96 kr.; ikke personligt tilpasset"}]
+  },
+  {
+    "scenario_id": "missing-tomorrow-data",
+    "provenance": "synthetic_test_only",
+    "schema_version": "aea_analysis/1",
+    "generated_at": "2026-12-17T16:05:00+01:00",
+    "horizon_end": "2026-12-18T16:05:00+01:00",
+    "quality": {"overall": "partial", "issues": ["tomorrow_prices_incomplete", "pv_forecast_stale"], "hsem_missing_inputs": ["tomorrow_prices"], "tomorrow_price_missing_hours": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23], "hsem_warnings": ["Næste dags priser mangler", "Solprognosen er forældet"]},
+    "measured": {"battery_soc": {"value": 52, "quality": "fresh_report", "report_age_s": 35}},
+    "ev": {"state": null, "quality": "source_unavailable"},
+    "forecasts": {"house_kwh_24h": 26.0, "pv_kwh_24h": null, "source": "HSEM_plan_slots"},
+    "known_prices": {"currency": "DKK/kWh", "quality": "incomplete", "windows": []},
+    "hsem_plan": {"summary": null, "charge_windows": [], "discharge_windows": [], "slots": []},
+    "ev_advice": {"quality": "no_complete_published_window", "windows": []},
+    "facts": [{"id": "soc", "kind": "measured", "label": "Batteri", "value": "52 %"}, {"id": "load", "kind": "forecast", "label": "Husforbrug", "value": "26 kWh næste døgn"}, {"id": "missing", "kind": "data_quality", "label": "Datamangler", "value": "Alle næste dags priser mangler; solprognose er forældet; EV-status unavailable"}]
+  }
+]

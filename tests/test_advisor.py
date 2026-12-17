@@ -1,0 +1,248 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
+import unittest
+
+from custom_components.aea_passiv.advisor import (
+    build_analysis_input, maximum_call_reserve, three_hour_ev_windows,
+    usage_cost, validate_response,
+)
+from custom_components.aea_passiv.budget import BudgetError, UsageLedger
+from custom_components.aea_passiv.openai_client import request_analysis
+
+UTC = timezone.utc
+NOW = datetime(2026, 12, 17, 15, 0, tzinfo=UTC)
+
+
+def state(entity_id, value, now=NOW, attributes=None):
+    return SimpleNamespace(
+        entity_id=entity_id, state=value, attributes=attributes or {}, last_updated=now,
+        last_reported=now, context=SimpleNamespace(id="ctx", parent_id=None),
+    )
+
+
+def diagnostic(now=NOW, *, publish_hours=24, include_prices=True):
+    slots = []
+    for index in range(96):
+        start = now + timedelta(minutes=15 * index)
+        price = 0.8 if 8 <= index < 20 else 2.0
+        slots.append({
+            "start": start.isoformat(), "end": (start + timedelta(minutes=15)).isoformat(),
+            "recommendation": "batteries_charge_grid" if index == 8 else "batteries_wait_mode",
+            "avg_house_consumption_kwh": 0.22, "solcast_pv_estimate_kwh": 0.03,
+            "grid_import_kwh": 0.1, "grid_export_kwh": 0,
+            "batteries_charged_kwh": 0.25 if index == 8 else 0,
+            "batteries_discharged_kwh": 0, "estimated_battery_soc_pct": 62,
+            "import_price": price if include_prices else None,
+            "ev_total_planned_load_kwh": 0,
+        })
+    published = now + timedelta(hours=publish_hours)
+    return {
+        "hsem_version": "7.2.0",
+        "dump_timestamp": now.isoformat(),
+        "planner_input": {"now_iso": now.isoformat(), "price_published_until": published.isoformat()},
+        "planner_output": {
+            "slots": slots,
+            "charge_windows": [{"start": (now + timedelta(hours=3)).isoformat(),
+                                "end": (now + timedelta(hours=4)).isoformat(),
+                                "recommendation": "batteries_charge_grid", "total_energy_kwh": 4}],
+            "data_quality": {"is_complete": True, "tomorrow_price_missing_hours": []},
+            "missing_inputs": [], "warnings": [],
+            "explanation": {"summary": "HSEM flytter opladning til billigere timer.",
+                            "selected_strategy": "charge_grid_discharge_peak",
+                            "estimated_total_cost": 12.5, "battery_soc_at_end_pct": 52},
+        },
+    }
+
+
+class AdvisorInputTests(unittest.TestCase):
+    def test_builds_fresh_bounded_input_and_known_ev_window(self):
+        states = {
+            "sensor.batteries_state_of_capacity": state("soc", "63"),
+            "sensor.hsem_house_load_power": state("load", "1200"),
+            "sensor.batteries_charge_discharge_power": state("battery", "-500"),
+            "sensor.power_meter_active_power": state("grid", "800"),
+            "binary_sensor.ev_hsem_charging_status": state("ev", "off"),
+        }
+        result = build_analysis_input(diagnostic(), states.get, now=NOW,
+                                      timezone_name="Europe/Copenhagen")
+        self.assertEqual(result["schema_version"], "aea_analysis/1")
+        self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode()), 48 * 1024)
+        self.assertEqual(result["measured"]["battery_soc"]["quality"], "fresh_report")
+        self.assertEqual(result["ev"]["state"], "off")
+        self.assertEqual(result["ev_advice"]["quality"], "illustrative_price_window")
+        self.assertEqual(result["ev_advice"]["windows"][0]["energy_from_grid_kwh"], 33)
+        self.assertEqual(result["ev_advice"]["windows"][0]["price_basis"], "published_hsem_input")
+        self.assertIn("house_24h", {fact["id"] for fact in result["facts"]})
+
+    def test_missing_prices_do_not_make_up_ev_window(self):
+        rows = diagnostic(NOW, publish_hours=0)["planner_output"]["slots"]
+        self.assertEqual(three_hour_ev_windows(rows, NOW.isoformat(), now=NOW), [])
+        result = build_analysis_input(diagnostic(NOW, publish_hours=0), lambda _: None,
+                                      now=NOW, timezone_name="Europe/Copenhagen")
+        self.assertEqual(result["ev_advice"]["windows"], [])
+        self.assertIn("ev_window_unavailable", result["quality"]["issues"])
+
+    def test_external_price_and_solar_sources_are_compacted_with_provenance(self):
+        slots = diagnostic()["planner_output"]["slots"]
+        price_rows = [{"start": row["start"], "end": row["end"], "price": row["import_price"]}
+                      for row in slots]
+        solar_rows = [{"period_start": (NOW + timedelta(minutes=30 * i)).isoformat(),
+                       "pv_estimate": 2.0} for i in range(48)]
+        states = {
+            "sensor.stromligning_current_price_vat": state(
+                "price", "1.1", attributes={"prices": price_rows[:48]}),
+            "binary_sensor.stromligning_tomorrow_available_vat": state(
+                "tomorrow", "on", attributes={"prices": price_rows[48:]}),
+            "sensor.solcast_pv_forecast_forecast_today": state(
+                "solcast", "1", attributes={"last_poll": NOW.isoformat(),
+                                               "detailedForecast": solar_rows[:24]}),
+            "sensor.solcast_pv_forecast_forecast_tomorrow": state(
+                "solcast2", "1", attributes={"last_poll": NOW.isoformat(),
+                                                "detailedForecast": solar_rows[24:]}),
+            "sensor.open_spot_forecast_dk2_price_forecast_ml": state(
+                "spot", "1", attributes={"last_poll": NOW.isoformat(), "stale": False,
+                                          "includes_vat": True, "includes_tariffs": True,
+                                          "predictions": [{"start": row["start"], "end": row["end"],
+                                                           "price": row["import_price"]} for row in slots]}),
+        }
+        result = build_analysis_input(diagnostic(), states.get, now=NOW,
+                                      timezone_name="Europe/Copenhagen")
+        self.assertEqual(result["forecasts"]["solcast"]["quality"], "forecast")
+        self.assertEqual(result["known_prices"]["stromligning"]["quality"], "published")
+        self.assertEqual(result["known_prices"]["open_spot_forecast"]["quality"], "available")
+        self.assertIn("open_spot_low", {fact["id"] for fact in result["facts"]})
+
+    def test_rejects_stale_or_naive_plan_clock(self):
+        stale = diagnostic(NOW - timedelta(minutes=21))
+        with self.assertRaisesRegex(ValueError, "stale"):
+            build_analysis_input(stale, lambda _: None, now=NOW,
+                                 timezone_name="Europe/Copenhagen")
+        with self.assertRaisesRegex(ValueError, "timezone"):
+            build_analysis_input(diagnostic(), lambda _: None,
+                                 now=datetime(2026, 12, 17), timezone_name="Europe/Copenhagen")
+
+    def test_response_requires_valid_fact_references(self):
+        response = {"status": "partial",
+                    "headline": {"text": "Planen ser fornuftig ud", "fact_ids": ["charge"]},
+                    "narrative": {"text": "HSEM venter med opladningen.", "fact_ids": ["charge"]},
+                    "next_24h": [{"text": "Batteriet oplades i nat.", "fact_ids": ["charge"]}],
+                    "ev_advice": {"text": "Ingen sikker ladeperiode endnu.", "fact_ids": ["charge"]},
+                    "attention": [], "uncertainty": []}
+        self.assertIs(validate_response(response, {"charge"}), response)
+        response["next_24h"][0]["fact_ids"] = ["invented"]
+        with self.assertRaisesRegex(ValueError, "ungrounded"):
+            validate_response(response, {"charge"})
+
+
+class BudgetTests(unittest.TestCase):
+    def test_reasoning_tokens_are_recorded_and_charged_once(self):
+        cost, counts = usage_cost("gpt-6-luna", {
+            "input_tokens": 1000, "output_tokens": 500,
+            "output_tokens_details": {"reasoning_tokens": 300}, "total_tokens": 1500,
+        })
+        self.assertEqual(counts["reasoning_tokens"], 300)
+        self.assertAlmostEqual(cost, 0.00035)
+
+    def test_reservation_budget_daily_limit_and_persistence(self):
+        ledger = UsageLedger()
+        reservation, estimate = ledger.reserve("gpt-6-luna", 1000, NOW, 5)
+        self.assertGreater(estimate, 0)
+        record = ledger.settle(reservation, "gpt-6-luna", {
+            "input_tokens": 1000, "output_tokens": 500,
+            "output_tokens_details": {"reasoning_tokens": 200},
+        }, NOW)
+        self.assertAlmostEqual(record["cost"], 0.00035)
+        self.assertEqual(UsageLedger(ledger.as_dict()).snapshot(NOW, 5)["reasoning_tokens_month"], 200)
+        with self.assertRaises(BudgetError):
+            ledger.reserve("gpt-6-luna", 1000, NOW + timedelta(hours=1), 5)
+        self.assertGreater(maximum_call_reserve("gpt-6.2-sol", 12000), 0.02)
+
+    def test_test_budget_is_separate_and_stops_before_cap(self):
+        ledger = UsageLedger()
+        for index in range(3):
+            reservation, _ = ledger.reserve("gpt-6.2-sol", 1000, NOW + timedelta(minutes=index), 5,
+                                            test=True, test_budget=0.1,
+                                            enforce_schedule=False)
+            ledger.settle(reservation, "gpt-6.2-sol", {
+                "input_tokens": 1000, "output_tokens": 500,
+                "output_tokens_details": {"reasoning_tokens": 200},
+            }, NOW + timedelta(minutes=index))
+        self.assertEqual(ledger.snapshot(NOW, 5, test=True, test_budget=0.1)["calls_today"], 3)
+        self.assertGreater(ledger.snapshot(NOW, 5)["spent_usd"], 0)
+
+    def test_comparison_reserve_uses_single_bounded_attempt(self):
+        ledger = UsageLedger()
+        _, reserve = ledger.reserve("gpt-6.2-sol", 12000, NOW, 5,
+                                    test=True, test_budget=1,
+                                    enforce_schedule=False, attempts=1,
+                                    max_output_tokens=450)
+        self.assertAlmostEqual(reserve, maximum_call_reserve(
+            "gpt-6.2-sol", 12000, max_output_tokens=450, attempts=1))
+
+    def test_invalid_usage_keeps_conservative_reservation(self):
+        ledger = UsageLedger()
+        reservation, _ = ledger.reserve("gpt-6-luna", 1000, NOW, 5)
+        with self.assertRaises(ValueError):
+            ledger.settle(reservation, "gpt-6-luna", {"input_tokens": 1}, NOW)
+        self.assertIn(reservation, ledger.reservations)
+
+
+class ComparisonFixtureTests(unittest.TestCase):
+    def test_three_scenarios_are_marked_and_structurally_suitable(self):
+        from pathlib import Path
+        scenarios = json.loads((Path(__file__).parents[1] / "custom_components" / "aea_passiv"
+                                / "comparison_scenarios.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(scenarios), 3)
+        self.assertTrue(all(item["provenance"] == "synthetic_test_only" for item in scenarios))
+        self.assertTrue(all(item.get("facts") for item in scenarios))
+        self.assertIn("missing", {fact["id"] for fact in scenarios[2]["facts"]})
+
+
+class FakeResponse:
+    status = 200
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return False
+
+    async def json(self, content_type=None):
+        return {"id": "resp-test", "model": "gpt-6-luna", "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text",
+                    "text": json.dumps({"status": "ok"})}]}],
+                "usage": {"input_tokens": 20, "output_tokens": 10,
+                          "output_tokens_details": {"reasoning_tokens": 4}}}
+
+
+class FakeSession:
+    aea_timeout = object()
+
+    def __init__(self):
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return FakeResponse()
+
+
+class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_responses_api_request_is_schema_constrained_and_not_stored(self):
+        session = FakeSession()
+        result = await request_analysis(session, "secret-test-value", "gpt-6-luna", {"facts": []},
+                                        max_output_tokens=450, max_attempts=1,
+                                        instructions="blind test instructions")
+        self.assertEqual(result["response_id"], "resp-test")
+        self.assertEqual(result["usage"]["output_tokens_details"]["reasoning_tokens"], 4)
+        body = session.calls[0][1]["json"]
+        self.assertFalse(body["store"])
+        self.assertTrue(body["text"]["format"]["strict"])
+        self.assertEqual(body["model"], "gpt-6-luna")
+        self.assertEqual(body["max_output_tokens"], 450)
+        self.assertEqual(body["instructions"], "blind test instructions")
+        self.assertEqual(session.calls[0][1]["headers"]["Authorization"], "Bearer secret-test-value")
+
+if __name__ == "__main__":
+    unittest.main()

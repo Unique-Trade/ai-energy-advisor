@@ -1,0 +1,9 @@
+generate_analysis:
+  name: Generate energy advice
+  description: Build a fresh read-only 24-hour analysis and request one budget-limited AI response.
+run_model_comparison:
+  name: Run blind model comparison
+  description: Run the one-time six-call Luna/Sol comparison within the $1 test cap and shared monthly budget.
+reveal_model_comparison:
+  name: Reveal model comparison identities
+  description: Reveal which model produced Model A and Model B after the blind review is complete.

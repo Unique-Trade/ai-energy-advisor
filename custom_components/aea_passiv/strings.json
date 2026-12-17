@@ -2,10 +2,25 @@
   "config": {
     "step": {
       "user": {
-        "title": "Enable AEA passive collection",
-        "description": "Read HSEM diagnostics and selected Home Assistant states, and write a separate local archive. No energy controls are exposed."
+        "title": "Set up AEA Energy Advisor",
+        "description": "AEA reads HSEM diagnostics and selected Home Assistant states. Open the integration options to configure the optional OpenAI energy advice. AEA does not control energy devices."
       }
     },
     "abort": {"already_configured": "The local collector is already configured."}
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "AEA AI advice",
+        "description": "The API key is stored in this Home Assistant config entry. It is never shown in sensor states or logs.",
+        "data": {
+          "api_key": "OpenAI API key (leave empty to keep the current key)",
+          "clear_api_key": "Remove the stored API key",
+          "model": "Model",
+          "analysis_enabled": "Enable ordinary AI analyses after model selection",
+          "monthly_budget_usd": "Monthly local budget (USD)"
+        }
+      }
+    }
   }
 }

@@ -2,10 +2,25 @@
   "config": {
     "step": {
       "user": {
-        "title": "Aktivér passiv AEA-opsamling",
-        "description": "Læser HSEM-diagnostik og udvalgte Home Assistant-tilstande og skriver til et separat lokalt arkiv. Tilføjer ingen energistyring."
+        "title": "Opsæt AEA Energirådgiver",
+        "description": "AEA læser HSEM-diagnostik og udvalgte Home Assistant-tilstande. Åbn integrationens indstillinger for at konfigurere den valgfrie OpenAI-energirådgivning. AEA styrer ikke energienheder."
       }
     },
     "abort": {"already_configured": "Den lokale opsamler er allerede konfigureret."}
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "AEA AI-rådgivning",
+        "description": "API-nøglen gemmes i denne Home Assistant-config entry. Den vises aldrig i sensorværdier eller logs.",
+        "data": {
+          "api_key": "OpenAI API-nøgle (lad feltet stå tomt for at beholde den nuværende nøgle)",
+          "clear_api_key": "Fjern den gemte API-nøgle",
+          "model": "Model",
+          "analysis_enabled": "Aktivér almindelige AI-analyser efter modelvalget",
+          "monthly_budget_usd": "Lokal månedsgrænse (USD)"
+        }
+      }
+    }
   }
 }

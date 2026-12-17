@@ -25,6 +25,7 @@ class Runtime:
     collector: Collector
     task: asyncio.Task
     unsubscribe: tuple
+    advisor: object | None = None
 
 
 async def setup(hass, entry):

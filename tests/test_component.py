@@ -250,6 +250,16 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
             hooks.append(token)
             return lambda: token.__setitem__(1, True)
 
+        class FakeStore:
+            def __init__(self, *args):
+                pass
+
+            async def async_load(self):
+                return {}
+
+            async def async_save(self, _):
+                pass
+
         async def call(domain, action, data, **flags):
             calls.append((domain, action, data, flags))
             return native(datetime.now(UTC))
@@ -259,8 +269,10 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
             "homeassistant.exceptions": SimpleNamespace(ConfigEntryNotReady=ValueError),
             "homeassistant.helpers.event": SimpleNamespace(
                 async_track_state_change_event=subscribe, async_track_time_interval=subscribe,
-                async_track_utc_time_change=subscribe,
+                async_track_utc_time_change=subscribe, async_track_time_change=subscribe,
             ),
+            "homeassistant.helpers.aiohttp_client": SimpleNamespace(async_get_clientsession=lambda _: object()),
+            "homeassistant.helpers.storage": SimpleNamespace(Store=FakeStore),
         }
         with patch.dict(sys.modules, module_stub):
             from custom_components.aea_passiv import async_setup_entry, async_unload_entry
@@ -268,10 +280,19 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
             hass = SimpleNamespace(
                 data={}, config=SimpleNamespace(path=lambda *p: str(Path(temp.name).joinpath(*p)),
                                                time_zone=ZONE.key),
-                services=SimpleNamespace(has_service=lambda *p: True, async_call=call),
+                services=SimpleNamespace(has_service=lambda *p: True, async_call=call,
+                                         async_register=lambda *a, **k: None,
+                                         async_remove=lambda *a, **k: None),
                 states=SimpleNamespace(get=lambda k: None), async_add_executor_job=asyncio.to_thread,
+                config_entries=SimpleNamespace(
+                    async_forward_entry_setups=lambda *a: asyncio.sleep(0),
+                    async_unload_platforms=lambda *a: asyncio.sleep(0, result=True),
+                ),
             )
-            entry = SimpleNamespace(async_create_background_task=lambda h, c, n: asyncio.create_task(c))
+            entry = SimpleNamespace(async_create_background_task=lambda h, c, n: asyncio.create_task(c),
+                                    async_on_unload=lambda fn: None,
+                                    add_update_listener=lambda fn: (lambda: None),
+                                    options={}, data={}, entry_id="test")
             self.assertTrue(await async_setup_entry(hass, entry))
             runtime = hass.data[DOMAIN]
             for _ in range(100):
@@ -288,7 +309,7 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
             await backup.async_post_backup(hass)
             self.assertTrue(await async_unload_entry(hass, entry))
             self.assertNotIn(DOMAIN, hass.data)
-            self.assertEqual(sum(cancelled for _, cancelled in hooks), 3)
+            self.assertEqual(sum(cancelled for _, cancelled in hooks), 6)
 
 
 if __name__ == "__main__":

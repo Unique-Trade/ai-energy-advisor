@@ -19,7 +19,8 @@ def main():
         parser.error("--version must match aea_passiv/manifest.json")
     output = ROOT / "dist" / f"aea_passiv-{version}.zip"
     output.parent.mkdir(exist_ok=True)
-    files = sorted(p for p in COMPONENT.rglob("*") if p.is_file())
+    files = sorted(p for p in COMPONENT.rglob("*")
+                   if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc")
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in files:
             relative = path.relative_to(ROOT).as_posix()

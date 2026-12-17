@@ -1,0 +1,441 @@
+"""HA orchestration for the read-only AEA advisor."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import json
+import logging
+from pathlib import Path
+import secrets
+import time
+from zoneinfo import ZoneInfo
+
+from homeassistant.core import callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_change,
+)
+from homeassistant.helpers.storage import Store
+
+from .advisor import (
+    INSTRUCTIONS, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, MODELS,
+    build_analysis_input, validate_response,
+)
+from .budget import BudgetError, UsageLedger
+from .collector import material_change, utc_now
+from .const import DOMAIN, EXPORT, HSEM, WORK_MODE
+from .openai_client import OpenAIRequestError, request_analysis
+
+LOG = logging.getLogger(__name__)
+SIGNAL_UPDATE = f"{DOMAIN}_advice_updated"
+STORAGE_KEY = f"{DOMAIN}.advisor"
+COMPARISON_KEY_STORE = f"{DOMAIN}.comparison_model_key"
+MAX_MONTHLY_BUDGET_USD = 5.0
+COMPARISON_BUDGET_USD = 1.0
+COMPARISON_OUTPUT_TOKENS = 450
+COMPARISON_MODELS = ("gpt-6-luna", "gpt-6.2-sol")
+COMPARISON_INSTRUCTIONS = INSTRUCTIONS + "\nDette er en blind modeltest. Svar kort: headline højst én sætning, narrative højst tre korte sætninger, højst to punkter i hver liste. Hvis provenance er synthetic_test_only, gør tydeligt opmærksom på, at det er et syntetisk eksempel og ikke aktuelle husdata. Brug kun de medsendte fact-id'er."
+COMPARISON_SCENARIOS = json.loads(
+    Path(__file__).with_name("comparison_scenarios.json").read_text(encoding="utf-8"))
+EV_STATUS = "binary_sensor.ev_hsem_charging_status"
+TOMORROW_PRICES = "binary_sensor.stromligning_tomorrow_available_vat"
+
+
+class AdvisorRuntime:
+    def __init__(self, hass, entry):
+        self.hass = hass
+        self.entry = entry
+        self.store = Store(hass, 1, STORAGE_KEY)
+        self.comparison_key_store = Store(hass, 1, COMPARISON_KEY_STORE)
+        self.http = async_get_clientsession(hass)
+        self.zone = ZoneInfo(hass.config.time_zone)
+        self.ledger = UsageLedger()
+        self.last_success = None
+        self.status = "starting"
+        self.last_error = None
+        self.comparison = None
+        self.comparison_model_key = None
+        self.comparison_revealed = False
+        self.unsubscribers = []
+        self.debounce_task = None
+        self.call_lock = asyncio.Lock()
+        self.started = False
+
+    async def async_start(self):
+        saved = await self.store.async_load() or {}
+        self.ledger = UsageLedger(saved.get("ledger"))
+        last = saved.get("last_success")
+        self.last_success = last if isinstance(last, dict) else None
+        self.last_error = saved.get("last_error") if isinstance(saved.get("last_error"), str) else None
+        comparison = saved.get("comparison")
+        self.comparison = comparison if isinstance(comparison, dict) else None
+        private = await self.comparison_key_store.async_load() or {}
+        model_key = private.get("model_key")
+        self.comparison_model_key = model_key if isinstance(model_key, dict) else None
+        self.comparison_revealed = bool(private.get("revealed", False))
+        if self.comparison and self.comparison.get("status") == "running":
+            self.comparison["status"] = "interrupted_after_restart"
+            self.comparison["last_error"] = "HA genstartede under sammenligningen; testen genoptages ikke automatisk."
+            await self._save()
+        self.status = "ready" if self.last_success else "waiting_for_first_analysis"
+
+        self.unsubscribers.extend([
+            async_track_time_change(self.hass, self._morning, hour=7, minute=0, second=0),
+            async_track_time_change(self.hass, self._afternoon, hour=16, minute=0, second=0),
+            async_track_state_change_event(
+                self.hass, [WORK_MODE, EV_STATUS, TOMORROW_PRICES], self._state_changed),
+        ])
+        self.hass.services.async_register(DOMAIN, "generate_analysis", self.async_manual_generate)
+        self.hass.services.async_register(DOMAIN, "run_model_comparison", self.async_run_model_comparison)
+        self.hass.services.async_register(DOMAIN, "reveal_model_comparison", self.async_reveal_model_comparison)
+        self.started = True
+
+    async def async_stop(self):
+        if not self.started:
+            return
+        for unsubscribe in self.unsubscribers:
+            unsubscribe()
+        self.unsubscribers.clear()
+        if self.debounce_task:
+            self.debounce_task.cancel()
+            self.debounce_task = None
+        if self.hass.services.has_service(DOMAIN, "generate_analysis"):
+            self.hass.services.async_remove(DOMAIN, "generate_analysis")
+        for service in ("run_model_comparison", "reveal_model_comparison"):
+            if self.hass.services.has_service(DOMAIN, service):
+                self.hass.services.async_remove(DOMAIN, service)
+        self.started = False
+
+    def _options(self):
+        options = self.entry.options
+        return {
+            "api_key": options.get("api_key") if "api_key" in options else self.entry.data.get("api_key"),
+            "model": options.get("model", "gpt-6.2-sol"),
+            "monthly_budget_usd": min(MAX_MONTHLY_BUDGET_USD,
+                                      max(0.1, float(options.get("monthly_budget_usd", MAX_MONTHLY_BUDGET_USD)))),
+            "analysis_enabled": bool(options.get("analysis_enabled", False)),
+        }
+
+    @callback
+    def _morning(self, now):
+        self.hass.async_create_task(self.async_generate("morning"))
+
+    @callback
+    def _afternoon(self, now):
+        self.hass.async_create_task(self._run_or_wait_for_prices())
+
+    async def _run_or_wait_for_prices(self):
+        state = self.hass.states.get(TOMORROW_PRICES)
+        if state is None or state.state != "on":
+            self.status = "waiting_for_tomorrow_prices"
+            self.last_error = "Næste dags offentliggjorte elpriser afventes."
+            await self._save()
+            self._notify()
+            return
+        await self.async_generate("afternoon")
+
+    @callback
+    def _state_changed(self, event):
+        entity_id = event.data.get("entity_id")
+        new = event.data.get("new_state")
+        old = event.data.get("old_state")
+        if entity_id == TOMORROW_PRICES:
+            local_now = utc_now().astimezone(self.zone)
+            if new is not None and new.state == "on" and local_now.hour >= 16:
+                self.hass.async_create_task(self.async_generate("afternoon_prices_published"))
+            return
+        if entity_id == WORK_MODE and material_change(old, new, utc_now()):
+            self._debounce("material_hsem_change")
+        elif entity_id == EV_STATUS and new is not None and new.state == "on" and (
+                old is None or old.state != "on"):
+            self._debounce("ev_session_started")
+
+    @callback
+    def _debounce(self, reason):
+        if self.debounce_task and not self.debounce_task.done():
+            return
+        self.debounce_task = self.hass.async_create_task(self._debounced_generate(reason))
+
+    async def _debounced_generate(self, reason):
+        try:
+            await asyncio.sleep(60)
+            await self.async_generate(reason)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self.debounce_task = None
+
+    async def async_manual_generate(self, call):
+        await self.async_generate("manual")
+
+    async def async_run_model_comparison(self, call):
+        if self.comparison and self.comparison.get("attempted"):
+            return
+        if not hasattr(self, "comparison_lock"):
+            self.comparison_lock = asyncio.Lock()
+        if self.comparison_lock.locked():
+            return
+        async with self.comparison_lock:
+            await self._run_model_comparison()
+
+    async def _run_model_comparison(self):
+        opts = self._options()
+        if not opts["api_key"]:
+            self.comparison = {"attempted": False, "status": "api_key_required",
+                               "last_error": "Tilføj OpenAI-nøglen under AEA-indstillinger før testen.",
+                               "completed_calls": 0, "scenarios": []}
+            await self._save()
+            self._notify()
+            return
+
+        model_a, model_b = secrets.SystemRandom().sample(COMPARISON_MODELS, 2)
+        self.comparison_model_key = {"model_a": model_a, "model_b": model_b}
+        self.comparison_revealed = False
+        await self.comparison_key_store.async_save({"model_key": self.comparison_model_key,
+                                                    "revealed": False})
+        self.comparison = {"attempted": True, "status": "running", "started_at": utc_now().isoformat(),
+                           "completed_calls": 0, "call_limit": 6,
+                           "test_budget_usd": COMPARISON_BUDGET_USD,
+                           "monthly_budget_usd": opts["monthly_budget_usd"],
+                           "scenarios": [], "last_error": None}
+        await self._save()
+        self._notify()
+
+        scenarios = [dict(item) for item in COMPARISON_SCENARIOS]
+        # Prefer one fresh real snapshot for the winter scenario when it contains
+        # both charge and discharge activity; otherwise retain the marked fixture.
+        try:
+            diagnostic = await self.hass.services.async_call(
+                HSEM, EXPORT, {"write_file": False}, blocking=True, return_response=True)
+            live = build_analysis_input(diagnostic, self.hass.states.get, now=utc_now(),
+                                        timezone_name=self.hass.config.time_zone)
+            if (live.get("quality", {}).get("overall") == "complete"
+                    and live.get("hsem_plan", {}).get("charge_windows")
+                    and any("discharge" in str(item.get("recommendation", "")).lower()
+                            for item in live.get("hsem_plan", {}).get("slots", []))):
+                live["scenario_id"] = "winter-live-ha"
+                live["provenance"] = "live_home_assistant_snapshot"
+                scenarios[0] = live
+        except Exception:
+            # The comparison remains useful with its explicitly synthetic fixture.
+            pass
+
+        for scenario in scenarios:
+            row = {"scenario_id": scenario.get("scenario_id"),
+                   "provenance": scenario.get("provenance"), "model_a": None, "model_b": None}
+            self.comparison["scenarios"].append(row)
+            for label, model in (("model_a", model_a), ("model_b", model_b)):
+                payload = json.dumps(scenario, ensure_ascii=False, separators=(",", ":"))
+                request_bytes = len((COMPARISON_INSTRUCTIONS + payload).encode("utf-8"))
+                now = utc_now()
+                try:
+                    reservation, _ = self.ledger.reserve(
+                        model, request_bytes, now.astimezone(self.zone), opts["monthly_budget_usd"],
+                        test=True, test_budget=COMPARISON_BUDGET_USD, enforce_schedule=False,
+                        attempts=1, max_output_tokens=COMPARISON_OUTPUT_TOKENS)
+                except BudgetError as err:
+                    self.comparison["status"] = "budget_stopped"
+                    self.comparison["last_error"] = err.code
+                    break
+                await self._save()
+                started = time.monotonic()
+                try:
+                    response = await request_analysis(
+                        self.http, opts["api_key"], model, scenario,
+                        max_output_tokens=COMPARISON_OUTPUT_TOKENS, max_attempts=1,
+                        instructions=COMPARISON_INSTRUCTIONS)
+                except OpenAIRequestError as err:
+                    self.ledger.fail(reservation, uncertain=err.uncertain)
+                    self.comparison["status"] = "stopped_on_api_error"
+                    self.comparison["last_error"] = err.code
+                    await self._save()
+                    break
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                usage = response.get("usage", {})
+                try:
+                    usage_record = self.ledger.settle(reservation, model, usage, utc_now())
+                    valid_ids = {item["id"] for item in scenario.get("facts", [])}
+                    if response.get("response_error"):
+                        raise ValueError("invalid_structured_response")
+                    result = validate_response(response.get("result"), valid_ids)
+                    row[label] = {"result": result,
+                                  "token_usage": {key: value for key, value in usage_record.items()
+                                                  if key not in ("model", "month", "at", "test")},
+                                  "cost_usd": usage_record["cost"], "latency_ms": elapsed_ms}
+                except Exception as err:
+                    if reservation in self.ledger.reservations:
+                        self.ledger.fail(reservation, uncertain=True)
+                    row[label] = {"error": "response_rejected", "latency_ms": elapsed_ms,
+                                  "token_usage": usage if isinstance(usage, dict) else {}}
+                    self.comparison["last_error"] = "Et svar kunne ikke valideres; øvrige testkald fortsætter."
+                self.comparison["completed_calls"] += 1
+                await self._save()
+                self._notify()
+            if self.comparison["status"] != "running":
+                break
+
+        if self.comparison["status"] == "running":
+            self.comparison["status"] = "complete" if self.comparison["completed_calls"] == 6 else "incomplete"
+        self.comparison["finished_at"] = utc_now().isoformat()
+        await self._save()
+        self._notify()
+
+    async def async_reveal_model_comparison(self, call):
+        if not self.comparison or not self.comparison.get("attempted") or not self.comparison_model_key:
+            return
+        self.comparison_revealed = True
+        await self.comparison_key_store.async_save({"model_key": self.comparison_model_key, "revealed": True})
+        self._notify()
+
+    async def async_generate(self, reason: str):
+        # A blind comparison is the only permitted API activity before the
+        # owner chooses a model. This guard also covers manual service calls.
+        if not self._options()["analysis_enabled"]:
+            self.status = "awaiting_model_choice"
+            self.last_error = "Almindelige AI-analyser afventer modelvalget efter den blinde test."
+            await self._save()
+            self._notify()
+            return
+        if self.call_lock.locked():
+            return
+        async with self.call_lock:
+            opts = self._options()
+            model = opts["model"]
+            api_key = opts["api_key"]
+            if not api_key:
+                self.status = "api_key_required"
+                self.last_error = "Tilføj OpenAI-nøglen under AEA-indstillinger for at aktivere analyse."
+                await self._save()
+                self._notify()
+                return
+            if model not in MODELS:
+                self.status = "configuration_error"
+                self.last_error = "Den valgte model understøttes ikke."
+                await self._save()
+                self._notify()
+                return
+            try:
+                diagnostic = await self.hass.services.async_call(
+                    HSEM, EXPORT, {"write_file": False}, blocking=True, return_response=True)
+                now = utc_now()
+                analysis_input = build_analysis_input(
+                    diagnostic, self.hass.states.get, now=now,
+                    timezone_name=self.hass.config.time_zone)
+                request_bytes = len((INSTRUCTIONS + json.dumps(
+                    analysis_input, ensure_ascii=False, separators=(",", ":"))).encode("utf-8"))
+                if request_bytes > MAX_INPUT_BYTES + 12_000:
+                    raise ValueError("analysis_input_too_large")
+            except Exception as err:
+                self.status = "data_unavailable"
+                self.last_error = self._safe_reason(err)
+                await self._save()
+                self._notify()
+                return
+
+            try:
+                reservation, _ = self.ledger.reserve(
+                    model, request_bytes, now.astimezone(self.zone), opts["monthly_budget_usd"],
+                    enforce_schedule=(reason != "comparison"), max_daily=3,
+                    min_interval_hours=4)
+            except BudgetError as err:
+                self.status = err.code
+                self.last_error = self._budget_message(err.code)
+                await self._save()
+                self._notify()
+                return
+            await self._save()
+            try:
+                response = await request_analysis(self.http, api_key, model, analysis_input)
+                usage = response.get("usage", {})
+                usage_record = self.ledger.settle(reservation, model, usage, utc_now())
+                await self._save()
+                if response.get("response_error"):
+                    raise ValueError(response["response_error"])
+                valid_ids = {item["id"] for item in analysis_input["facts"]}
+                result = validate_response(response.get("result"), valid_ids)
+                self.last_success = {
+                    "result": result,
+                    "generated_at": utc_now().isoformat(),
+                    "analysis_input_at": analysis_input["generated_at"],
+                    "model": model,
+                    "reason": reason,
+                    "response_id": response.get("response_id"),
+                    "usage": usage_record,
+                    "quality": analysis_input["quality"],
+                }
+                self.status = "fresh"
+                self.last_error = None
+                await self._save()
+            except OpenAIRequestError as err:
+                self.ledger.fail(reservation, uncertain=err.uncertain)
+                self.status = err.code
+                self.last_error = self._error_message(err.code)
+                await self._save()
+            except Exception as err:
+                # If response usage has already been settled, the cost is retained.
+                # Keep the prior valid analysis and mark it stale when appropriate.
+                if reservation in self.ledger.reservations:
+                    self.ledger.fail(reservation, uncertain=True)
+                self.status = "response_rejected"
+                self.last_error = self._safe_reason(err)
+                await self._save()
+            self._notify()
+
+    async def _save(self):
+        await self.store.async_save({"ledger": self.ledger.as_dict(),
+                                     "last_success": self.last_success,
+                                     "last_error": self.last_error,
+                                     "comparison": self.comparison})
+
+    def _notify(self):
+        from homeassistant.helpers.dispatcher import async_dispatcher_send
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+
+    @staticmethod
+    def _safe_reason(error):
+        text = str(error)
+        if text.startswith("HSEM plan") or text.startswith("analysis") or text.startswith("compact"):
+            return text[:200]
+        return "Data eller svar kunne ikke valideres."
+
+    @staticmethod
+    def _error_message(code):
+        return {
+            "api_key_missing": "OpenAI-nøgle mangler.",
+            "rate_limited": "OpenAI har midlertidigt begrænset kaldet.",
+            "api_authentication_failed": "OpenAI-nøglen blev afvist; kontrollér AEA-indstillingerne.",
+            "api_transport_error": "Forbindelsen til OpenAI fejlede; budgetreservationen beholdes forsigtigt.",
+            "api_server_error": "OpenAI-tjenesten svarede ikke efter ét genforsøg.",
+        }.get(code, "OpenAI-kaldet fejlede; seneste gyldige analyse bevares.")
+
+    @staticmethod
+    def _budget_message(code):
+        return {
+            "monthly_budget_exhausted": "Det lokale månedlige API-budget er nået.",
+            "daily_call_limit": "Dagens grænse på tre analyser er nået.",
+            "minimum_interval": "Der skal gå mindst fire timer mellem analyser.",
+        }.get(code, "API-kaldet blev stoppet af budgetkontrollen.")
+
+    def view(self):
+        now = utc_now().astimezone(self.zone)
+        summary = self.ledger.snapshot(now, self._options()["monthly_budget_usd"])
+        result = self.last_success
+        age_hours = None
+        if result:
+            stamp = datetime.fromisoformat(result["generated_at"])
+            age_hours = max(0, (now - stamp.astimezone(self.zone)).total_seconds() / 3600)
+        if result and age_hours is not None and age_hours >= 30:
+            freshness = "stale"
+        elif result and age_hours is not None and age_hours >= 18:
+            freshness = "aging"
+        elif result:
+            freshness = "fresh"
+        else:
+            freshness = "none"
+        return {"status": self.status, "freshness": freshness, "last_error": self.last_error,
+                "last_success": result, "age_hours": round(age_hours, 1) if age_hours is not None else None,
+                "budget": summary,
+                "comparison": self.comparison,
+                "comparison_model_key": self.comparison_model_key if self.comparison_revealed else None,
+                "comparison_revealed": self.comparison_revealed}
