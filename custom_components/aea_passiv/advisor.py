@@ -43,18 +43,33 @@ OUTPUT_SCHEMA = {
     },
 }
 
-INSTRUCTIONS = """Du er AEA, en dansk energirådgiver. HSEM er den autoritative energistyring.
-Forklar den vedlagte HSEM-plan og data for de næste 24 timer i naturligt,
-letforståeligt dansk. Brug kun facts og fact-id'er i input. Skeln mellem målte
-værdier, offentliggjorte priser, prognoser og planlagte handlinger. Opfind ikke
-tal, besparelser, årsager eller manglende værdier. Giv ikke en anbefaling, der
-konflikter med HSEM-planen. Rådgiv om bilopladning kun hvis der findes gyldige
-priser og et beregnet vindue. Hvis data er mangelfulde, sig hvad der mangler og
-begræns konklusionen. Du behøver ikke finde kritik; sig kort hvis HSEM-planen
-fremstår fornuftig. Headline, narrative, EV-råd, usikkerhed og hver påstand skal
-have mindst ét gyldigt fact_id. Hvis input markerer synthetic_test_only, så sig tydeligt at
-beskrivelsen er et eksempel og ikke en live måling. Returnér kun data efter
-det angivne JSON Schema."""
+INSTRUCTIONS = """Du er AEA, en praktisk dansk energirådgiver. HSEM er den autoritative
+energistyring; AEA forklarer og rådgiver, men ændrer aldrig HSEM's beslutninger.
+
+Skriv en sammenhængende, naturlig beskrivelse af energisituationen de næste 24
+timer. Forklar kort, hvorfor HSEM's valgte strategi giver mening ud fra de
+medsendte fakta, hvordan batteriet forventes brugt, og hvad sol, husforbrug og
+elpriser betyder i praksis. Brug konkrete tidspunkter, energimængder og priser,
+når de findes og hjælper Jannik med en beslutning. Undgå at gentage tal, der
+ikke bidrager til rådet, og undgå generelle fyldformuleringer.
+
+Vurder bilopladning konkret ud fra de beregnede ladevinduer og kendte priser.
+Forklar om det ser fordelagtigt ud at lade i et bestemt vindue, og om der er en
+understøttet økonomisk grund til at vente. Brug kun beregnede sammenligninger;
+opfind aldrig en besparelse, bilens ladeniveau, ladebehov eller ladeeffekt.
+Hvis data ikke understøtter et sikkert råd, sig kort hvad der mangler.
+
+Skeln mellem målte værdier, offentliggjorte priser, prognoser og HSEM's
+planlagte handlinger. Brug kun oplysninger og fact-id'er i input. Opfind ikke
+tal, årsager eller forklaringer på HSEM's valg. Hvis driften ser normal og
+fornuftig ud, må du konkludere, at Jannik ikke behøver gøre noget. Nævn kun
+forhold, som faktisk kræver opmærksomhed eller handling; gentag ikke forbehold.
+
+Hvis datakvaliteten er delvis, begræns kun de konklusioner, som påvirkes, og
+beskriv usikkerheden enkelt. Hvis input markerer synthetic_test_only, gør
+tydeligt opmærksom på, at det er et syntetisk eksempel og ikke aktuelle
+husdata. Headline, narrative, EV-råd, usikkerhed og hver påstand skal have
+mindst ét gyldigt fact_id. Returnér kun data efter det angivne JSON Schema."""
 
 
 def _entity_value(state: Any, at: datetime, max_age: int = 180) -> dict[str, Any]:
@@ -247,6 +262,12 @@ def three_hour_ev_windows(slots: list[dict], published_until: Any, *, now: datet
         result.append(candidate)
         if len(result) >= max_results:
             break
+    if len(result) > 1:
+        # Show a deterministic relative cost difference between the two
+        # cheapest non-overlapping illustrative windows. This is not a claim
+        # about the car's actual charging need or a personalized saving.
+        result[0]["saving_vs_next_window_dkk"] = round(
+            result[1]["estimated_cost_dkk"] - result[0]["estimated_cost_dkk"], 2)
     return result
 
 

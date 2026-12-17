@@ -22,8 +22,32 @@ class UsageLedger:
                       if isinstance(k, str) and isinstance(v, (int, float)) and v >= 0}
         self.reservations = {str(k): dict(v) for k, v in state.get("reservations", {}).items()
                              if isinstance(v, dict)}
-        self.calls = [str(x) for x in state.get("calls", []) if isinstance(x, str)][-120:]
         self.usage = [dict(x) for x in state.get("usage", []) if isinstance(x, dict)][-200:]
+        calls = [str(x) for x in state.get("calls", []) if isinstance(x, str)]
+        self.test_calls = [str(x) for x in state.get("test_calls", [])
+                           if isinstance(x, str)]
+        # Older ledgers stored comparison and ordinary calls in the same list.
+        # Move timestamps that closely match completed test usage or pending
+        # test reservations so a one-off comparison cannot exhaust the daily
+        # ordinary-analysis limit after upgrade.
+        legacy_test_times = [row.get("at") for row in self.usage
+                             if row.get("test") and isinstance(row.get("at"), str)]
+        legacy_test_times.extend(row.get("at") for row in self.reservations.values()
+                                 if row.get("test") and isinstance(row.get("at"), str))
+        legacy_test_times = [self._parse(value) for value in legacy_test_times]
+        legacy_test_times = [value for value in legacy_test_times if value is not None]
+        ordinary_calls = []
+        for raw in calls:
+            parsed = self._parse(raw)
+            match = next((index for index, value in enumerate(legacy_test_times)
+                          if parsed is not None and abs((parsed - value).total_seconds()) <= 300), None)
+            if match is None:
+                ordinary_calls.append(raw)
+            else:
+                self.test_calls.append(raw)
+                legacy_test_times.pop(match)
+        self.calls = ordinary_calls[-120:]
+        self.test_calls = self.test_calls[-120:]
 
     @staticmethod
     def month_key(now: datetime) -> str:
@@ -80,7 +104,7 @@ class UsageLedger:
             "amount": reserve, "month": month, "at": now.isoformat(), "test": test,
             "model": model,
         }
-        self.calls.append(now.isoformat())
+        (self.test_calls if test else self.calls).append(now.isoformat())
         return reservation_id, reserve
 
     def settle(self, reservation_id: str, model: str, usage: dict, now: datetime) -> dict:
@@ -117,7 +141,8 @@ class UsageLedger:
         spent = self._spent(month, test=test)
         reserved = self._reserved(month, test=test)
         month_prefix = month + "-"
-        today = [self._parse(item) for item in self.calls]
+        call_times = self.test_calls if test else self.calls
+        today = [self._parse(item) for item in call_times]
         today = [item for item in today if item is not None and item.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d")]
         return {"month": month, "spent_usd": round(spent, 6),
                 "reserved_usd": round(reserved, 6),
@@ -126,10 +151,11 @@ class UsageLedger:
                 "last_analysis_at": max(today).isoformat() if today else None,
                 "reasoning_tokens_month": sum(
                     int(item.get("reasoning_tokens", 0)) for item in self.usage
-                    if item.get("month") == month and bool(item.get("test")) == test),
+                    if item.get("month") == month and (test is False or bool(item.get("test")))),
                 "uncertain_reservations": sum(bool(item.get("uncertain")) for item in self.reservations.values()
                                                if item.get("month") == month and bool(item.get("test")) == test)}
 
     def as_dict(self) -> dict:
         return {"spent_by_month": self.spent, "reservations": self.reservations,
-                "calls": self.calls[-120:], "usage": self.usage[-200:]}
+                "calls": self.calls[-120:], "test_calls": self.test_calls[-120:],
+                "usage": self.usage[-200:]}

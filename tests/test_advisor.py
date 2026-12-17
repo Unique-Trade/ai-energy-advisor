@@ -84,6 +84,21 @@ class AdvisorInputTests(unittest.TestCase):
         self.assertEqual(result["ev_advice"]["windows"], [])
         self.assertIn("ev_window_unavailable", result["quality"]["issues"])
 
+    def test_ev_window_cost_comparison_is_deterministic(self):
+        slots = []
+        for index in range(32):
+            start = NOW + timedelta(minutes=15 * index)
+            price = 1.0 if index < 12 else 2.0
+            slots.append({"start": start.isoformat(),
+                          "end": (start + timedelta(minutes=15)).isoformat(),
+                          "import_price": price})
+        windows = three_hour_ev_windows(
+            slots, (NOW + timedelta(hours=8)).isoformat(), now=NOW)
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(windows[0]["estimated_cost_dkk"], 33.0)
+        self.assertEqual(windows[1]["estimated_cost_dkk"], 66.0)
+        self.assertEqual(windows[0]["saving_vs_next_window_dkk"], 33.0)
+
     def test_external_price_and_solar_sources_are_compacted_with_provenance(self):
         slots = diagnostic()["planner_output"]["slots"]
         price_rows = [{"start": row["start"], "end": row["end"], "price": row["import_price"]}
@@ -171,6 +186,46 @@ class BudgetTests(unittest.TestCase):
             }, NOW + timedelta(minutes=index))
         self.assertEqual(ledger.snapshot(NOW, 5, test=True, test_budget=0.1)["calls_today"], 3)
         self.assertGreater(ledger.snapshot(NOW, 5)["spent_usd"], 0)
+        # Test-call reasoning is part of total monthly usage, but test calls
+        # must not consume the ordinary daily analysis allowance.
+        self.assertEqual(ledger.snapshot(NOW, 5)["reasoning_tokens_month"], 600)
+        self.assertEqual(ledger.snapshot(NOW, 5)["calls_today"], 0)
+        ordinary, _ = ledger.reserve("gpt-6.2-sol", 1000, NOW, 5)
+        self.assertEqual(ledger.snapshot(NOW, 5)["calls_today"], 1)
+
+    def test_legacy_comparison_calls_are_migrated_out_of_daily_counter(self):
+        legacy = UsageLedger()
+        for index in range(6):
+            at = NOW + timedelta(minutes=index)
+            reservation, _ = legacy.reserve("gpt-6-luna", 1000, at, 5,
+                                             test=True, test_budget=1,
+                                             enforce_schedule=False)
+            legacy.settle(reservation, "gpt-6-luna", {
+                "input_tokens": 100, "output_tokens": 50,
+            }, at + timedelta(seconds=2))
+        legacy_state = legacy.as_dict()
+        legacy_state["calls"] = legacy_state.pop("test_calls")
+        restored = UsageLedger(legacy_state)
+        self.assertEqual(restored.snapshot(NOW, 5)["calls_today"], 0)
+        self.assertEqual(restored.snapshot(NOW, 5, test=True)["calls_today"], 6)
+        restored.reserve("gpt-6.2-sol", 1000, NOW + timedelta(minutes=10), 5)
+        self.assertEqual(restored.snapshot(NOW, 5)["calls_today"], 1)
+
+    def test_rejected_answer_still_has_settled_usage(self):
+        ledger = UsageLedger()
+        reservation, _ = ledger.reserve("gpt-6.2-sol", 1000, NOW, 5)
+        ledger.settle(reservation, "gpt-6.2-sol", {
+            "input_tokens": 100, "output_tokens": 50,
+            "output_tokens_details": {"reasoning_tokens": 20},
+        }, NOW)
+        malformed = {"status": "ok", "headline": {"text": "Påstand uden gyldig kilde.",
+                     "fact_ids": ["not-a-fact"]}}
+        with self.assertRaises(ValueError):
+            validate_response(malformed, {"real_fact"})
+        state = ledger.as_dict()
+        self.assertEqual(len(state["usage"]), 1)
+        self.assertGreater(state["usage"][0]["cost"], 0)
+        self.assertEqual(ledger.snapshot(NOW, 5)["reasoning_tokens_month"], 20)
 
     def test_comparison_reserve_uses_single_bounded_attempt(self):
         ledger = UsageLedger()

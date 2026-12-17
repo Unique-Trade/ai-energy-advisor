@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2
+
+- Udbygget rådgiverinstruktionen med praktiske 24-timers forklaringer og datagrundede råd om bilopladning.
+- Adskilt engangstestkald fra den daglige ordinære analysetæller; ældre ledger migreres automatisk.
+- Budgetoversigten summerer reasoning tokens på tværs af test og ordinære kald uden at dobbeltregne dem som output.
+- Tilføjet målrettede regressionstests for kaldetæller, migrering, reasoning tokens og afviste AI-svar.
+
 ## 1.0.1
 
 - Fixed options-flow construction for Home Assistant Core 2026.12.2; API key and existing options remain preserved.
