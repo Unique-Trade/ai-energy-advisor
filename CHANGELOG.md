@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3 (candidate)
+
+- Preserve response validation and grounding while reporting fixed, redacted diagnostic codes for schema, fact-reference, refusal, truncation, and JSON errors.
+- Never persist model output or arbitrary exception text in rejection diagnostics.
+
 ## 1.0.2
 
 - Udbygget rådgiverinstruktionen med praktiske 24-timers forklaringer og datagrundede råd om bilopladning.

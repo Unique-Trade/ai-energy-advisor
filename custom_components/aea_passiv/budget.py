@@ -75,7 +75,8 @@ class UsageLedger:
                 *, test: bool = False, test_budget: float = 1.0,
                 enforce_schedule: bool = True, max_daily: int = 3,
                 min_interval_hours: int = 4, attempts: int = 2,
-                max_output_tokens: int = MAX_OUTPUT_TOKENS) -> tuple[str, float]:
+                max_output_tokens: int = MAX_OUTPUT_TOKENS,
+                record_analysis: bool = True) -> tuple[str, float]:
         if now.tzinfo is None or now.utcoffset() is None:
             raise BudgetError("clock_invalid")
         month = self.month_key(now)
@@ -93,7 +94,7 @@ class UsageLedger:
         recent = [self._parse(item) for item in self.calls]
         recent = [item for item in recent if item is not None and item >= cutoff]
         self.calls = [item.isoformat() for item in recent]
-        if enforce_schedule:
+        if enforce_schedule and record_analysis:
             if len([item for item in recent if item.date() == now.date()]) >= max_daily:
                 raise BudgetError("daily_call_limit")
             if recent and now - max(recent) < timedelta(hours=min_interval_hours):
@@ -104,7 +105,8 @@ class UsageLedger:
             "amount": reserve, "month": month, "at": now.isoformat(), "test": test,
             "model": model,
         }
-        (self.test_calls if test else self.calls).append(now.isoformat())
+        if record_analysis:
+            (self.test_calls if test else self.calls).append(now.isoformat())
         return reservation_id, reserve
 
     def settle(self, reservation_id: str, model: str, usage: dict, now: datetime) -> dict:

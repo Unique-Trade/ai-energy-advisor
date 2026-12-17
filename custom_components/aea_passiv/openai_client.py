@@ -7,7 +7,10 @@ import logging
 from typing import Any
 import uuid
 
-from .advisor import INSTRUCTIONS, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, response_json_text
+from .advisor import (
+    INSTRUCTIONS, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, response_json_text,
+    safe_response_error,
+)
 
 LOG = logging.getLogger(__name__)
 API_URL = "https://api.openai.com/v1/responses"
@@ -79,7 +82,7 @@ async def request_analysis(session: Any, api_key: str, model: str, analysis_inpu
                     text = response_json_text(payload)
                     parsed = json.loads(text)
                 except (ValueError, json.JSONDecodeError) as err:
-                    return {"result": None, "usage": usage, "response_error": "invalid_structured_response",
+                    return {"result": None, "usage": usage, "response_error": safe_response_error(err),
                             "response_id": payload.get("id"), "model": payload.get("model", model)}
                 return {"result": parsed, "usage": usage, "response_error": None,
                         "response_id": payload.get("id"),

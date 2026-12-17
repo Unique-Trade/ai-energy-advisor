@@ -6,7 +6,8 @@ import unittest
 
 from custom_components.aea_passiv.advisor import (
     build_analysis_input, maximum_call_reserve, three_hour_ev_windows,
-    usage_cost, validate_response,
+    response_retryable, retry_failure_summary, retry_instruction, retry_output_limit, safe_response_error,
+    transient_api_error, usage_cost, validate_response,
 )
 from custom_components.aea_passiv.budget import BudgetError, UsageLedger
 from custom_components.aea_passiv.openai_client import request_analysis
@@ -150,6 +151,31 @@ class AdvisorInputTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ungrounded"):
             validate_response(response, {"charge"})
 
+    def test_response_rejection_diagnostics_are_specific_but_redacted(self):
+        self.assertEqual(safe_response_error(ValueError("ungrounded ev_advice")),
+                         "response_ungrounded_ev_advice")
+        self.assertEqual(safe_response_error(ValueError("invalid narrative text")),
+                         "response_invalid_narrative_text")
+        self.assertEqual(safe_response_error(ValueError("OpenAI response is incomplete")),
+                         "response_incomplete")
+        unsafe = ValueError("raw model output and sk-test-secret must never persist")
+        self.assertEqual(safe_response_error(unsafe), "response_invalid_unclassified")
+        self.assertNotIn("sk-test-secret", safe_response_error(unsafe))
+
+    def test_retry_policy_is_bounded_and_specific(self):
+        self.assertTrue(response_retryable("response_ungrounded_ev_advice"))
+        self.assertTrue(response_retryable("response_incomplete"))
+        self.assertFalse(response_retryable("response_refusal"))
+        self.assertTrue(transient_api_error("api_transport_error"))
+        self.assertFalse(transient_api_error("api_authentication_failed"))
+        self.assertEqual(retry_output_limit("response_incomplete"), 2000)
+        self.assertEqual(retry_output_limit("response_invalid_json"), 1400)
+        self.assertIn("fact_ids present", retry_instruction("response_ungrounded_narrative"))
+        summary = retry_failure_summary("response_ungrounded_narrative", "api_server_error")
+        self.assertIn("response_ungrounded_narrative", summary)
+        self.assertIn("api_server_error", summary)
+        self.assertNotIn("secret", retry_failure_summary("secret output", "api_server_error"))
+
 
 class BudgetTests(unittest.TestCase):
     def test_reasoning_tokens_are_recorded_and_charged_once(self):
@@ -226,6 +252,22 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(len(state["usage"]), 1)
         self.assertGreater(state["usage"][0]["cost"], 0)
         self.assertEqual(ledger.snapshot(NOW, 5)["reasoning_tokens_month"], 20)
+
+    def test_retry_usage_counts_twice_but_as_one_daily_analysis(self):
+        ledger = UsageLedger()
+        first, _ = ledger.reserve("gpt-6.2-sol", 1000, NOW, 5,
+                                  attempts=1, max_output_tokens=1400)
+        ledger.settle(first, "gpt-6.2-sol", {"input_tokens": 100, "output_tokens": 40}, NOW)
+        retry, _ = ledger.reserve("gpt-6.2-sol", 1200, NOW + timedelta(seconds=2), 5,
+                                  enforce_schedule=False, attempts=1, max_output_tokens=2000,
+                                  record_analysis=False)
+        ledger.settle(retry, "gpt-6.2-sol", {"input_tokens": 120, "output_tokens": 60},
+                      NOW + timedelta(seconds=3))
+        snapshot = ledger.snapshot(NOW + timedelta(seconds=4), 5)
+        self.assertEqual(snapshot["calls_today"], 1)
+        self.assertAlmostEqual(snapshot["spent_usd"],
+                               usage_cost("gpt-6.2-sol", {"input_tokens": 100, "output_tokens": 40})[0]
+                               + usage_cost("gpt-6.2-sol", {"input_tokens": 120, "output_tokens": 60})[0])
 
     def test_comparison_reserve_uses_single_bounded_attempt(self):
         ledger = UsageLedger()

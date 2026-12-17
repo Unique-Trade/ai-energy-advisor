@@ -561,6 +561,90 @@ def validate_response(result: Any, valid_fact_ids: set[str]) -> dict:
     return result
 
 
+def safe_response_error(error: Exception) -> str:
+    """Return a fixed diagnostic code for known response failures.
+
+    Never include model text, exception details, prompts, or credentials in
+    persisted diagnostics. Unknown failures intentionally stay generic.
+    """
+    if isinstance(error, json.JSONDecodeError):
+        return "response_invalid_json"
+    message = str(error)
+    extraction_errors = {
+        "OpenAI response is incomplete": "response_incomplete",
+        "OpenAI declined the request": "response_refusal",
+        "OpenAI response contains no text": "response_no_text",
+        "response must be an object": "response_not_object",
+        "response keys do not match schema": "response_schema_keys_mismatch",
+        "invalid analysis status": "response_invalid_status",
+    }
+    response_codes = {
+        "response_incomplete", "response_refusal", "response_no_text",
+        "response_invalid_json", "response_not_object", "response_schema_keys_mismatch",
+        "response_invalid_status", "response_invalid_unclassified",
+    }
+    for field in ("headline", "narrative", "ev_advice", "next_24h", "attention", "uncertainty"):
+        response_codes.update({f"response_invalid_{field}_structure",
+                               f"response_invalid_{field}_text",
+                               f"response_ungrounded_{field}"})
+    if message in response_codes:
+        return message
+    if message in extraction_errors:
+        return extraction_errors[message]
+    for field in ("headline", "narrative", "ev_advice", "next_24h", "attention", "uncertainty"):
+        if message == f"invalid {field}":
+            return f"response_invalid_{field}_structure"
+        if message == f"invalid {field} text":
+            return f"response_invalid_{field}_text"
+        if message == f"ungrounded {field}":
+            return f"response_ungrounded_{field}"
+    return "response_invalid_unclassified"
+
+
+def response_retryable(code: str) -> bool:
+    """Whether one bounded retry could plausibly produce a usable answer."""
+    if code == "response_refusal":
+        return False
+    return code.startswith("response_")
+
+
+def transient_api_error(code: str) -> bool:
+    """API failures where one bounded retry may succeed without configuration changes."""
+    return code in {"api_transport_error", "api_server_error", "rate_limited"}
+
+
+def retry_output_limit(code: str) -> int:
+    """Increase the response cap only when the prior response was cut off."""
+    return min(2000, MAX_OUTPUT_TOKENS + 600) if code == "response_incomplete" else MAX_OUTPUT_TOKENS
+
+
+def retry_failure_summary(first_code: str, second_code: str) -> str:
+    """Format two bounded internal error codes without arbitrary exception text."""
+    allowed_api_codes = {
+        "api_transport_error", "api_server_error", "rate_limited",
+        "api_authentication_failed", "api_key_missing", "http_client_unavailable",
+        "usage_missing", "invalid_attempt_limit", "response_retry_budget_exhausted",
+    }
+
+    def safe_code(code: str) -> str:
+        if code in allowed_api_codes or (code.startswith("api_http_") and code[9:].isdigit()):
+            return code
+        mapped = safe_response_error(ValueError(code))
+        return mapped if mapped != "response_invalid_unclassified" else "unknown_safe_error"
+
+    return f"retry_failed:first={safe_code(first_code)};second={safe_code(second_code)}"
+
+
+def retry_instruction(code: str) -> str:
+    """Small corrective instruction based only on a fixed diagnostic code."""
+    if code.startswith("response_ungrounded_"):
+        return ("Retry: use only fact_ids present in the supplied facts. Every factual claim "
+                "must cite one or more of those exact IDs; omit claims you cannot support.")
+    if code == "response_incomplete":
+        return "Retry: complete the full structured response; do not stop before the JSON object is complete."
+    return "Retry: return exactly one complete JSON object matching the required schema, with no extra keys or prose."
+
+
 def response_json_text(response: dict) -> str:
     """Extract the first completed text response and reject refusal/incomplete output."""
     if not isinstance(response, dict) or response.get("status") != "completed":

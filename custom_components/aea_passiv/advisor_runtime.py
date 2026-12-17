@@ -20,7 +20,9 @@ from homeassistant.helpers.storage import Store
 
 from .advisor import (
     INSTRUCTIONS, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, MODELS,
-    build_analysis_input, validate_response,
+    build_analysis_input, response_retryable, retry_instruction,
+    retry_failure_summary, retry_output_limit, safe_response_error,
+    transient_api_error, validate_response,
 )
 from .budget import BudgetError, UsageLedger
 from .collector import material_change, utc_now
@@ -358,7 +360,7 @@ class AdvisorRuntime:
                 reservation, _ = self.ledger.reserve(
                     model, request_bytes, now.astimezone(self.zone), opts["monthly_budget_usd"],
                     enforce_schedule=(reason != "comparison"), max_daily=3,
-                    min_interval_hours=4)
+                    min_interval_hours=4, attempts=1, max_output_tokens=MAX_OUTPUT_TOKENS)
             except BudgetError as err:
                 self.status = err.code
                 self.last_error = self._budget_message(err.code)
@@ -366,41 +368,86 @@ class AdvisorRuntime:
                 self._notify()
                 return
             await self._save()
-            try:
-                response = await request_analysis(self.http, api_key, model, analysis_input)
-                usage = response.get("usage", {})
-                usage_record = self.ledger.settle(reservation, model, usage, utc_now())
-                await self._save()
-                if response.get("response_error"):
-                    raise ValueError(response["response_error"])
-                valid_ids = {item["id"] for item in analysis_input["facts"]}
-                result = validate_response(response.get("result"), valid_ids)
-                self.last_success = {
-                    "result": result,
-                    "generated_at": utc_now().isoformat(),
-                    "analysis_input_at": analysis_input["generated_at"],
-                    "model": model,
-                    "reason": reason,
-                    "response_id": response.get("response_id"),
-                    "usage": usage_record,
-                    "quality": analysis_input["quality"],
-                }
-                self.status = "fresh"
-                self.last_error = None
-                await self._save()
-            except OpenAIRequestError as err:
-                self.ledger.fail(reservation, uncertain=err.uncertain)
-                self.status = err.code
-                self.last_error = self._error_message(err.code)
-                await self._save()
-            except Exception as err:
-                # If response usage has already been settled, the cost is retained.
-                # Keep the prior valid analysis and mark it stale when appropriate.
-                if reservation in self.ledger.reservations:
-                    self.ledger.fail(reservation, uncertain=True)
-                self.status = "response_rejected"
-                self.last_error = self._safe_reason(err)
-                await self._save()
+            attempt_code = None
+            first_error_code = None
+            for attempt in range(2):
+                attempt_tokens = retry_output_limit(attempt_code) if attempt else MAX_OUTPUT_TOKENS
+                attempt_instructions = (INSTRUCTIONS if attempt == 0 else
+                                        INSTRUCTIONS + "\n" + retry_instruction(attempt_code))
+                if attempt:
+                    retry_bytes = len((attempt_instructions + json.dumps(
+                        analysis_input, ensure_ascii=False, separators=(",", ":"))).encode("utf-8"))
+                    try:
+                        reservation, _ = self.ledger.reserve(
+                            model, retry_bytes, utc_now().astimezone(self.zone),
+                            opts["monthly_budget_usd"], enforce_schedule=False,
+                            attempts=1, max_output_tokens=attempt_tokens,
+                            record_analysis=False)
+                    except BudgetError:
+                        self.status = "response_rejected"
+                        self.last_error = retry_failure_summary(
+                            first_error_code or "response_invalid_unclassified",
+                            "response_retry_budget_exhausted")
+                        await self._save()
+                        break
+                    await self._save()
+                try:
+                    response = await request_analysis(
+                        self.http, api_key, model, analysis_input,
+                        max_output_tokens=attempt_tokens, max_attempts=1,
+                        instructions=attempt_instructions)
+                    usage_record = self.ledger.settle(
+                        reservation, model, response.get("usage", {}), utc_now())
+                    await self._save()
+                    if response.get("response_error"):
+                        raise ValueError(response["response_error"])
+                    valid_ids = {item["id"] for item in analysis_input["facts"]}
+                    result = validate_response(response.get("result"), valid_ids)
+                    self.last_success = {
+                        "result": result,
+                        "generated_at": utc_now().isoformat(),
+                        "analysis_input_at": analysis_input["generated_at"],
+                        "model": model,
+                        "reason": reason,
+                        "response_id": response.get("response_id"),
+                        "usage": usage_record,
+                        "quality": analysis_input["quality"],
+                    }
+                    self.status = "fresh"
+                    self.last_error = None
+                    await self._save()
+                    break
+                except OpenAIRequestError as err:
+                    self.ledger.fail(reservation, uncertain=err.uncertain)
+                    if attempt == 0 and transient_api_error(err.code):
+                        attempt_code = err.code
+                        first_error_code = err.code
+                        await asyncio.sleep(1)
+                        continue
+                    self.status = err.code
+                    self.last_error = (retry_failure_summary(first_error_code, err.code)
+                                       if attempt and first_error_code else self._error_message(err.code))
+                    await self._save()
+                    break
+                except Exception as err:
+                    # Usage is settled before validation; transport uncertainty is
+                    # reserved conservatively if no usage could be recorded.
+                    if reservation in self.ledger.reservations:
+                        self.ledger.fail(reservation, uncertain=True)
+                    code = safe_response_error(err)
+                    if attempt == 0 and response_retryable(code):
+                        attempt_code = code
+                        first_error_code = code
+                        await asyncio.sleep(1)
+                        continue
+                    self.status = "response_rejected"
+                    if attempt and first_error_code:
+                        self.last_error = retry_failure_summary(first_error_code, code)
+                    else:
+                        self.last_error = (code if code != "response_invalid_unclassified"
+                                           else "Data eller svar kunne ikke valideres.")
+                    await self._save()
+                    break
             self._notify()
 
     async def _save(self):
@@ -418,6 +465,9 @@ class AdvisorRuntime:
         text = str(error)
         if text.startswith("HSEM plan") or text.startswith("analysis") or text.startswith("compact"):
             return text[:200]
+        code = safe_response_error(error)
+        if code != "response_invalid_unclassified":
+            return code
         return "Data eller svar kunne ikke valideres."
 
     @staticmethod
