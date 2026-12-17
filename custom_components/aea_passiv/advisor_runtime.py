@@ -36,10 +36,17 @@ COMPARISON_BUDGET_USD = 1.0
 COMPARISON_OUTPUT_TOKENS = 450
 COMPARISON_MODELS = ("gpt-6-luna", "gpt-6.2-sol")
 COMPARISON_INSTRUCTIONS = INSTRUCTIONS + "\nDette er en blind modeltest. Svar kort: headline højst én sætning, narrative højst tre korte sætninger, højst to punkter i hver liste. Hvis provenance er synthetic_test_only, gør tydeligt opmærksom på, at det er et syntetisk eksempel og ikke aktuelle husdata. Brug kun de medsendte fact-id'er."
-COMPARISON_SCENARIOS = json.loads(
-    Path(__file__).with_name("comparison_scenarios.json").read_text(encoding="utf-8"))
 EV_STATUS = "binary_sensor.ev_hsem_charging_status"
 TOMORROW_PRICES = "binary_sensor.stromligning_tomorrow_available_vat"
+
+
+def _load_comparison_scenarios():
+    """Read bundled fixtures off the Home Assistant event loop."""
+    path = Path(__file__).with_name("comparison_scenarios.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise ValueError("Invalid comparison scenario structure")
+    return data
 
 
 class AdvisorRuntime:
@@ -57,12 +64,19 @@ class AdvisorRuntime:
         self.comparison = None
         self.comparison_model_key = None
         self.comparison_revealed = False
+        self.comparison_scenarios = []
         self.unsubscribers = []
         self.debounce_task = None
         self.call_lock = asyncio.Lock()
         self.started = False
 
     async def async_start(self):
+        try:
+            self.comparison_scenarios = await self.hass.async_add_executor_job(
+                _load_comparison_scenarios)
+        except (OSError, ValueError, TypeError) as err:
+            LOG.error("Unable to load blind comparison scenarios: %s", type(err).__name__)
+            self.comparison_scenarios = []
         saved = await self.store.async_load() or {}
         self.ledger = UsageLedger(saved.get("ledger"))
         last = saved.get("last_success")
@@ -202,7 +216,14 @@ class AdvisorRuntime:
         await self._save()
         self._notify()
 
-        scenarios = [dict(item) for item in COMPARISON_SCENARIOS]
+        if not self.comparison_scenarios:
+            self.comparison = {"attempted": False, "status": "scenario_data_error",
+                               "last_error": "Scenariedata kunne ikke indlæses.",
+                               "completed_calls": 0, "scenarios": []}
+            await self._save()
+            self._notify()
+            return
+        scenarios = [dict(item) for item in self.comparison_scenarios]
         # Prefer one fresh real snapshot for the winter scenario when it contains
         # both charge and discharge activity; otherwise retain the marked fixture.
         try:

@@ -75,6 +75,15 @@ class DbCase(unittest.TestCase):
         with self.store.connect(write=False) as db:
             self.assertEqual(archive.plan_sources(db, SITE, archive.utc((T - timedelta(seconds=1)).isoformat())), {})
 
+    def test_source_rejects_non_finite_values_and_reports_bounded_reason(self):
+        from math import nan
+
+        record = {"source": "forecast", "values": [{"price": nan}]}
+        self.assertEqual(Collector.source_problem(record), "source_non_finite_value")
+        self.assertEqual(Collector.source_problem({"source": "forecast", "values": [object()]}),
+                         "source_non_json_value")
+        self.assertEqual(Collector.source_problem({"source": "forecast", "values": [1]}), None)
+
     def test_returning_source_version_as_of(self):
         src = {"source": "synthetic", "topic": "published_buy_today",
                "availability": "available", "unit": "DKK/kWh"}
@@ -238,6 +247,61 @@ class AsyncCase(unittest.IsolatedAsyncioTestCase):
 
 
 class AdapterCase(unittest.IsolatedAsyncioTestCase):
+    async def test_options_flow_uses_current_home_assistant_constructor_and_preserves_key(self):
+        """HA 2026.12 constructs options flows with no config_entry argument."""
+        class FakeConfigFlow:
+            def __init_subclass__(cls, **kwargs):
+                return super().__init_subclass__()
+
+            def async_create_entry(self, **kwargs):
+                return kwargs
+
+            def async_show_form(self, **kwargs):
+                return kwargs
+
+        class FakeOptionsFlowWithReload:
+            def __init__(self):
+                pass
+
+            def async_create_entry(self, **kwargs):
+                return kwargs
+
+            def async_show_form(self, **kwargs):
+                return kwargs
+
+        config_entries = SimpleNamespace(ConfigFlow=FakeConfigFlow,
+                                         OptionsFlowWithReload=FakeOptionsFlowWithReload)
+        module_stub = {
+            "voluptuous": SimpleNamespace(Optional=lambda key, **kw: key,
+                                           Required=lambda key, **kw: key,
+                                           Schema=lambda schema: schema),
+            "homeassistant": SimpleNamespace(config_entries=config_entries),
+            "homeassistant.config_entries": config_entries,
+            "homeassistant.core": SimpleNamespace(callback=lambda fn: fn),
+            "homeassistant.helpers.selector": SimpleNamespace(selector=lambda item: item),
+        }
+        with patch.dict(sys.modules, module_stub):
+            from custom_components.aea_passiv.config_flow import AeaPassivConfigFlow, AeaPassivOptionsFlow
+
+            entry = SimpleNamespace(options={
+                "api_key": "stored-secret", "model": "gpt-6.2-sol",
+                "monthly_budget_usd": 5.0, "analysis_enabled": False,
+            })
+            flow = AeaPassivConfigFlow.async_get_options_flow(entry)
+            self.assertIsInstance(flow, AeaPassivOptionsFlow)
+            flow.config_entry = entry  # Set by Home Assistant before the first step.
+            result = await flow.async_step_init()
+            self.assertEqual(result["step_id"], "init")
+
+            result = await flow.async_step_init({
+                "model": "gpt-6-luna", "monthly_budget_usd": 4.0,
+                "analysis_enabled": False, "api_key": "", "clear_api_key": False,
+            })
+            self.assertEqual(result["data"]["api_key"], "stored-secret")
+            self.assertEqual(result["data"]["model"], "gpt-6-luna")
+            self.assertEqual(result["data"]["monthly_budget_usd"], 4.0)
+            self.assertFalse(result["data"]["analysis_enabled"])
+
     async def test_config_entry_and_backup_platform_lifecycle_without_ha_runtime(self):
         """Contract double for HA APIs. No live-HA claim is made by this test."""
         temp = tempfile.TemporaryDirectory()

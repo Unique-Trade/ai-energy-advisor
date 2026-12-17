@@ -1,12 +1,15 @@
 {
   "domain": "aea_passiv",
   "name": "AEA Energirådgiver",
-  "after_dependencies": ["backup", "hsem"],
+  "after_dependencies": [
+    "backup",
+    "hsem"
+  ],
   "codeowners": [],
   "config_flow": true,
   "dependencies": [],
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "requirements": [],
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

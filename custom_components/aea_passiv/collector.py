@@ -308,8 +308,12 @@ class Collector:
                         self.plan_pending = False
                     if plan is not None:
                         batch.append(plan)
-                elif kind == "source" and self.source_size(payload) > MAX_SOURCE:
-                    self.issue("source_too_large_or_invalid")
+                elif kind == "source":
+                    problem = self.source_problem(payload)
+                    if problem is not None:
+                        self.issue(problem)
+                    else:
+                        batch.append((kind, at, payload))
                 else:
                     batch.append((kind, at, payload))
             await self.flush(batch)
@@ -320,6 +324,18 @@ class Collector:
             return len(canonical(payload))
         except (ValueError, TypeError):
             return MAX_SOURCE + 1
+
+    @staticmethod
+    def source_problem(payload):
+        try:
+            size = len(canonical(payload))
+        except ValueError:
+            # canonical() sets allow_nan=False; this rejects NaN and infinities.
+            return "source_non_finite_value"
+        except TypeError:
+            # Preserve strict JSON-only archive contents (e.g. reject datetime objects).
+            return "source_non_json_value"
+        return "source_over_size_limit" if size > MAX_SOURCE else None
 
     def stop(self):
         # During an active backup, do not release its write gate to flush.

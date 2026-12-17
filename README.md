@@ -4,7 +4,7 @@ AEA is a read-only Home Assistant integration that combines the AEA Passiv archi
 
 ## Install with HACS
 
-Add this repository as a custom integration repository in HACS, choose a reviewed release, and install it. Updating AEA Passiv 0.1.0 to AEA 1.0.0 preserves `/config/aea_passiv/archive.sqlite3`; do not install a second copy of the integration. Restart Home Assistant Core once, then add or open **AEA Energirådgiver** in Settings → Devices & services.
+Add this repository as a custom integration repository in HACS, choose a reviewed release, and install it. Updating AEA 1.0.0 to 1.0.1 preserves `/config/aea_passiv/archive.sqlite3`; do not install a second copy of the integration. Restart Home Assistant Core once, then add or open **AEA Energirådgiver** in Settings → Devices & services.
 
 The passive archive works without an API key. To enable advice, enter a dedicated OpenAI key in the integration options. The key is stored in the Home Assistant config entry. It is not shown in sensors or logs; Home Assistant backups may include it. Protect those backups.
 
@@ -28,7 +28,7 @@ python -m unittest discover -s tests -v
 Build the reproducible HACS/release asset with:
 
 ```sh
-python tools/build_release.py --version 1.0.0
+python tools/build_release.py --version 1.0.1
 ```
 
 ## Data handling

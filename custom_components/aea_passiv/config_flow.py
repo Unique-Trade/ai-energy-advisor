@@ -21,7 +21,9 @@ class AeaPassivConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
-        return AeaPassivOptionsFlow(config_entry)
+        # Current Home Assistant constructs the options flow without arguments
+        # and assigns ``config_entry`` before invoking its first step.
+        return AeaPassivOptionsFlow()
 
 
 class AeaPassivOptionsFlow(config_entries.OptionsFlowWithReload):

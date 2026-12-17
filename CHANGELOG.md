@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- Fixed options-flow construction for Home Assistant Core 2026.12.2; API key and existing options remain preserved.
+- Loaded blind-comparison fixtures in the executor instead of synchronously in the event loop.
+- Kept the 128 KiB source cap and classified rejected records as non-finite, non-JSON, or over-limit without logging source data.
+
 ## 1.0.0
 
 - Combined AEA Passiv archive and AEA 1.0 read-only energy advisor in one Home Assistant integration.
