@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.4
+
+- Filter HSEM plan slots to the rolling 24-hour horizon before applying the bounded slot limit.
+- Check interval coverage for HSEM energy totals, Solcast forecasts, and price sources; incomplete periods are not presented as complete-day totals.
+- Prorate interval energy for the first and last partial periods in a rolling horizon.
+
 ## 1.0.3 (candidate)
 
 - Preserve response validation and grounding while reporting fixed, redacted diagnostic codes for schema, fact-reference, refusal, truncation, and JSON errors.

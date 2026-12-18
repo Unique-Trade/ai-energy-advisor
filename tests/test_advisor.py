@@ -77,6 +77,73 @@ class AdvisorInputTests(unittest.TestCase):
         self.assertEqual(result["ev_advice"]["windows"][0]["price_basis"], "published_hsem_input")
         self.assertIn("house_24h", {fact["id"] for fact in result["facts"]})
 
+    def test_192_slot_plan_selects_rolling_horizon_before_bounding(self):
+        midnight = datetime(2026, 12, 18, 0, 0, tzinfo=UTC)
+        for offset in (timedelta(0), timedelta(hours=7, minutes=7),
+                       timedelta(hours=23, minutes=52)):
+            at = midnight + offset
+            data = diagnostic(at)
+            data["planner_output"]["slots"] = []
+            for index in range(192):
+                start = midnight + timedelta(minutes=15 * index)
+                data["planner_output"]["slots"].append({
+                    "start": start.isoformat(),
+                    "end": (start + timedelta(minutes=15)).isoformat(),
+                    "avg_house_consumption_kwh": 0.25,
+                    "solcast_pv_estimate_kwh": 0.05,
+                    "grid_import_kwh": 0.1,
+                    "grid_export_kwh": 0,
+                    "batteries_charged_kwh": 0,
+                    "batteries_discharged_kwh": 0,
+                    "estimated_battery_soc_pct": 60,
+                    "import_price": 1.0,
+                })
+            result = build_analysis_input(data, lambda _: None, now=at,
+                                          timezone_name="Europe/Copenhagen")
+            self.assertTrue(result["quality"]["hsem_plan_coverage"]["complete"], offset)
+            self.assertAlmostEqual(result["forecasts"]["house_kwh_24h"], 24, places=2)
+            self.assertAlmostEqual(result["forecasts"]["pv_kwh_24h"], 4.8, places=2)
+            self.assertLessEqual(len(result["hsem_plan"]["slots"]), 100)
+            self.assertEqual(len(result["hsem_plan"]["slots"]), 96 if offset == timedelta(0) else 97)
+            self.assertIn("house_24h", {fact["id"] for fact in result["facts"]})
+
+    def test_partial_hsem_period_never_emits_full_day_energy_totals(self):
+        data = diagnostic()
+        del data["planner_output"]["slots"][40]
+        result = build_analysis_input(data, lambda _: None, now=NOW,
+                                      timezone_name="Europe/Copenhagen")
+        self.assertFalse(result["quality"]["hsem_plan_coverage"]["complete"])
+        self.assertIsNone(result["forecasts"]["house_kwh_24h"])
+        self.assertIsNone(result["forecasts"]["pv_kwh_24h"])
+        ids = {fact["id"] for fact in result["facts"]}
+        self.assertNotIn("house_24h", ids)
+        self.assertNotIn("pv_24h", ids)
+
+    def test_partial_solar_and_price_coverage_are_not_full_horizon_facts(self):
+        rows = diagnostic()["planner_output"]["slots"]
+        price_rows = [{"start": row["start"], "end": row["end"], "price": 1.0}
+                      for row in rows[:48]]
+        solar_rows = [{"period_start": (NOW + timedelta(minutes=30 * i)).isoformat(),
+                       "pv_estimate": 2.0} for i in range(24)]
+        states = {
+            "sensor.stromligning_current_price_vat": state(
+                "price", "1.1", attributes={"prices": price_rows}),
+            "binary_sensor.stromligning_tomorrow_available_vat": state(
+                "tomorrow", "on", attributes={"prices": []}),
+            "sensor.solcast_pv_forecast_forecast_today": state(
+                "solcast", "1", attributes={"last_poll": NOW.isoformat(),
+                                               "detailedForecast": solar_rows}),
+            "sensor.solcast_pv_forecast_forecast_tomorrow": state(
+                "solcast2", "1", attributes={"last_poll": NOW.isoformat(),
+                                                "detailedForecast": []}),
+        }
+        result = build_analysis_input(diagnostic(), states.get, now=NOW,
+                                      timezone_name="Europe/Copenhagen")
+        self.assertEqual(result["forecasts"]["solcast"]["quality"], "partial")
+        self.assertIsNone(result["forecasts"]["solcast"]["pv_kwh_24h"])
+        self.assertEqual(result["known_prices"]["stromligning"]["quality"], "partial")
+        self.assertIsNone(result["known_prices"]["stromligning"]["min_dkk_kwh"])
+
     def test_missing_prices_do_not_make_up_ev_window(self):
         rows = diagnostic(NOW, publish_hours=0)["planner_output"]["slots"]
         self.assertEqual(three_hour_ev_windows(rows, NOW.isoformat(), now=NOW), [])

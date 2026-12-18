@@ -94,6 +94,39 @@ def _iso_or_none(value: Any) -> str | None:
     return parsed.isoformat() if parsed else None
 
 
+def _interval_coverage(records: list[tuple[datetime, datetime]], now: datetime,
+                       horizon_end: datetime) -> dict[str, Any]:
+    """Measure the union of intervals clipped to the rolling analysis window."""
+    clipped = sorted((max(start, now), min(end, horizon_end))
+                     for start, end in records if end > now and start < horizon_end)
+    covered_seconds = 0.0
+    cursor = now
+    has_gap = False
+    has_overlap = False
+    for start, end in clipped:
+        if end <= start:
+            continue
+        if start > cursor + timedelta(seconds=1):
+            has_gap = True
+        elif start < cursor - timedelta(seconds=1):
+            has_overlap = True
+        if end > cursor:
+            covered_seconds += (end - max(cursor, start)).total_seconds()
+            cursor = end
+    horizon_seconds = (horizon_end - now).total_seconds()
+    complete = (not has_gap and not has_overlap and cursor >= horizon_end - timedelta(seconds=1)
+                and abs(covered_seconds - horizon_seconds) <= 1)
+    return {"covered_hours": round(min(covered_seconds, horizon_seconds) / 3600, 3),
+            "expected_hours": round(horizon_seconds / 3600, 3),
+            "complete": complete, "has_gap": has_gap, "has_overlap": has_overlap}
+
+
+def _overlap_fraction(start: datetime, end: datetime, now: datetime,
+                      horizon_end: datetime) -> float:
+    overlap = max(0.0, (min(end, horizon_end) - max(start, now)).total_seconds())
+    return overlap / (end - start).total_seconds()
+
+
 def _freshness(state: Any, now: datetime, *, provider_clock: Any = None, stale_flag: Any = None,
                max_age: int = 7200) -> str:
     if state is None:
@@ -133,16 +166,20 @@ def _published_price_summary(get_state, now: datetime, horizon_end: datetime) ->
                 continue
             start, end = aware(row.get("start")), aware(row.get("end"))
             price = number(row.get("price"))
-            if start and end and end - start == timedelta(minutes=15) and price is not None and now <= start < horizon_end:
+            if (start and end and end - start == timedelta(minutes=15) and price is not None
+                    and end > now and start < horizon_end):
                 records.append({"start": start.isoformat(), "end": end.isoformat(), "price": price})
     records.sort(key=lambda item: item["start"])
+    coverage = _interval_coverage([(aware(row["start"]), aware(row["end"])) for row in records], now, horizon_end)
     prices = [item["price"] for item in records]
-    return {"source": "Stromligning", "quality": "published" if records else "unavailable",
+    complete = bool(records) and coverage["complete"]
+    return {"source": "Stromligning", "quality": "published" if complete else "partial" if records else "unavailable",
             "unit": "DKK/kWh", "slot_count": len(records),
-            "min_dkk_kwh": min(prices) if prices else None,
-            "max_dkk_kwh": max(prices) if prices else None,
+            "min_dkk_kwh": min(prices) if complete else None,
+            "max_dkk_kwh": max(prices) if complete else None,
             "first_slot": records[0] if records else None,
             "last_slot": records[-1] if records else None,
+            "coverage": coverage,
             "issues": issues[:4]}
 
 
@@ -166,16 +203,19 @@ def _open_spot_summary(state: Any, now: datetime, horizon_end: datetime) -> dict
             continue
         start, end = aware(row.get("start")), aware(row.get("end"))
         price = number(row.get("price"))
-        if start and end and end > start and now <= start < horizon_end and price is not None:
+        if start and end and end > start and end > now and start < horizon_end and price is not None:
             valid.append({"start": start.isoformat(), "end": end.isoformat(), "price_dkk_kwh": price,
                           "confidence": number(row.get("confidence"))})
+    coverage = _interval_coverage([(aware(row["start"]), aware(row["end"])) for row in valid], now, horizon_end)
     prices = [row["price_dkk_kwh"] for row in valid]
-    return {"source": "Open Spot Forecast DK2", "quality": quality,
+    complete = bool(valid) and coverage["complete"]
+    return {"source": "Open Spot Forecast DK2", "quality": "available" if complete else "partial" if valid else quality,
             "unit": attrs.get("unit_of_measurement", "DKK/kWh"),
             "stale": attrs.get("stale"), "last_poll": _iso_or_none(attrs.get("last_poll")),
-            "slot_count": len(valid), "min_dkk_kwh": min(prices) if prices else None,
-            "max_dkk_kwh": max(prices) if prices else None,
-            "lowest_price_slot": min(valid, key=lambda row: row["price_dkk_kwh"]) if valid else None}
+            "slot_count": len(valid), "min_dkk_kwh": min(prices) if complete else None,
+            "max_dkk_kwh": max(prices) if complete else None,
+            "lowest_price_slot": min(valid, key=lambda row: row["price_dkk_kwh"]) if complete else None,
+            "coverage": coverage}
 
 
 def _solcast_summary(get_state, now: datetime, horizon_end: datetime) -> dict:
@@ -199,17 +239,24 @@ def _solcast_summary(get_state, now: datetime, horizon_end: datetime) -> dict:
             if not isinstance(row, dict):
                 continue
             start = aware(row.get("period_start"))
+            end = aware(row.get("period_end"))
+            if start and end is None:
+                end = start + timedelta(minutes=30)
             power = number(row.get("pv_estimate"))
-            if start and now <= start < horizon_end and power is not None:
-                records[start] = {"start": start.isoformat(), "kw_mean": power,
-                                  "kwh_estimate": power * 0.5}
+            if start and end and end > start and end > now and start < horizon_end and power is not None:
+                records[start] = {"start": start.isoformat(), "end": end.isoformat(),
+                                  "kw_mean": power,
+                                  "kwh_estimate": power * (end - start).total_seconds() / 3600}
     values = list(records.values())
-    total = sum(row["kwh_estimate"] for row in values) if values else None
+    coverage = _interval_coverage([(aware(row["start"]), aware(row["end"])) for row in values], now, horizon_end)
+    total = (sum(row["kwh_estimate"] * _overlap_fraction(aware(row["start"]), aware(row["end"]), now, horizon_end)
+                 for row in values) if values and coverage["complete"] else None)
     peak = max(values, key=lambda row: row["kw_mean"]) if values else None
     stale = not values or all(item != "available" for item in source_qualities)
-    return {"source": "Solcast", "quality": "stale_or_missing" if stale else "forecast",
+    return {"source": "Solcast", "quality": "stale_or_missing" if stale else "forecast" if total is not None else "partial",
             "slot_count": len(values), "pv_kwh_24h": round(total, 2) if total is not None else None,
-            "peak_period": peak, "source_statuses": sorted(set(source_qualities))}
+            "peak_period": peak, "coverage": coverage,
+            "source_statuses": sorted(set(source_qualities))}
 
 
 def three_hour_ev_windows(slots: list[dict], published_until: Any, *, now: datetime,
@@ -300,16 +347,21 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
     aggregate = {"house_kwh": 0.0, "pv_kwh": 0.0, "grid_import_kwh": 0.0,
                  "grid_export_kwh": 0.0, "battery_charge_kwh": 0.0,
                  "battery_discharge_kwh": 0.0}
-    have_house = have_pv = False
-    for raw in slots_in[:MAX_PLAN_SLOTS]:
+    coverage_rows = []
+    metric_complete = {"house_kwh": True, "pv_kwh": True}
+    metric_seen = {"house_kwh": False, "pv_kwh": False}
+    for raw in slots_in:
         if not isinstance(raw, dict):
             quality.append("invalid_plan_slot")
             continue
         start, end = aware(raw.get("start")), aware(raw.get("end"))
         if start is None or end is None or end <= start or end <= now or start >= horizon_end:
             continue
-        slot = {"start": start.isoformat(), "end": end.isoformat(),
+        overlap_fraction = _overlap_fraction(start, end, now, horizon_end)
+        clipped_start, clipped_end = max(start, now), min(end, horizon_end)
+        slot = {"start": clipped_start.isoformat(), "end": clipped_end.isoformat(),
                 "action": _bounded_text(raw.get("recommendation"), 60)}
+        coverage_rows.append((start, end))
         numeric = (
             ("avg_house_consumption_kwh", "house_kwh"),
             ("solcast_pv_estimate_kwh", "pv_kwh"),
@@ -324,18 +376,40 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
         for source, target in numeric:
             value = number(raw.get(source))
             if value is not None:
-                slot[target] = round(value, 4)
+                is_energy = target in {
+                    "house_kwh", "pv_kwh", "grid_import_kwh", "grid_export_kwh",
+                    "battery_charge_kwh", "battery_discharge_kwh", "ev_planned_kwh",
+                }
+                slot[target] = round(value * overlap_fraction if is_energy else value, 4)
                 if target in aggregate:
-                    aggregate[target] += value
+                    aggregate[target] += value * overlap_fraction
                 if target == "house_kwh":
-                    have_house = True
+                    metric_seen["house_kwh"] = True
                 if target == "pv_kwh":
-                    have_pv = True
+                    metric_seen["pv_kwh"] = True
+            elif target in metric_complete:
+                metric_complete[target] = False
         slots.append(slot)
     if not slots:
         quality.append("no_current_hsem_slots")
     slots.sort(key=lambda slot: slot["start"])
-    slots = slots[:MAX_PLAN_SLOTS]
+    plan_coverage = _interval_coverage(coverage_rows, now, horizon_end)
+    if len(slots) > MAX_PLAN_SLOTS:
+        # The cap applies after temporal filtering. More than 100 overlapping
+        # rows is unexpected for a 24h/15m plan, so expose the affected window
+        # as incomplete instead of silently reporting a truncated sum.
+        slots = slots[:MAX_PLAN_SLOTS]
+        plan_coverage["complete"] = False
+        quality.append("hsem_plan_slot_limit_reached")
+    if not plan_coverage["complete"]:
+        quality.append("hsem_plan_24h_incomplete")
+    if plan_coverage["has_overlap"]:
+        quality.append("hsem_plan_slots_overlap")
+    for key in metric_complete:
+        if not metric_seen[key] or not metric_complete[key]:
+            metric_complete[key] = False
+            quality.append("hsem_" + ("house" if key == "house_kwh" else "pv") + "_24h_incomplete")
+    metric_complete = {key: value and plan_coverage["complete"] for key, value in metric_complete.items()}
 
     def add_fact(fact_id: str, kind: str, label: str, value: Any) -> None:
         if len(facts) < MAX_FACTS and value is not None:
@@ -405,6 +479,8 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
         quality.append("solcast_forecast_stale_or_missing")
     if stromligning.get("quality") != "published":
         quality.append("stromligning_prices_unavailable")
+        if stromligning.get("quality") == "partial":
+            quality.append("stromligning_24h_incomplete")
     if open_spot.get("quality") == "available" and open_spot.get("lowest_price_slot"):
         low = open_spot["lowest_price_slot"]
         add_fact("open_spot_low", "forecast", "Laveste Open Spot-prisprognose",
@@ -442,14 +518,14 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
             charge_windows.append(window)
             add_fact(f"charge_window_{index + 1}", "plan", "HSEM planlagt opladning", window)
 
-    if have_house:
+    if metric_complete["house_kwh"]:
         add_fact("house_24h", "forecast", "HSEM-forventet husforbrug næste døgn", f"{aggregate['house_kwh']:.1f} kWh")
     else:
-        quality.append("house_forecast_missing")
-    if have_pv:
+        quality.append("house_forecast_missing_or_incomplete")
+    if metric_complete["pv_kwh"]:
         add_fact("pv_24h", "forecast", "Solprognose i HSEM-planen næste døgn", f"{aggregate['pv_kwh']:.1f} kWh")
     else:
-        quality.append("pv_forecast_missing")
+        quality.append("pv_forecast_missing_or_incomplete")
 
     prices = []
     for slot in slots:
@@ -482,14 +558,16 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
             "hsem_missing_inputs": missing,
             "tomorrow_price_missing_hours": missing_tomorrow_prices[:24],
             "hsem_warnings": plan_warnings,
+            "hsem_plan_coverage": plan_coverage,
+            "hsem_energy_totals_complete": metric_complete,
             "hsem_plan_age_seconds": max(0, int(plan_age)),
         },
         "measured": measurements,
         "hsem_status": {"degraded_mode": degraded, "applier": applier},
         "ev": ev,
         "forecasts": {
-            "house_kwh_24h": round(aggregate["house_kwh"], 3) if have_house else None,
-            "pv_kwh_24h": round(aggregate["pv_kwh"], 3) if have_pv else None,
+            "house_kwh_24h": round(aggregate["house_kwh"], 3) if metric_complete["house_kwh"] else None,
+            "pv_kwh_24h": round(aggregate["pv_kwh"], 3) if metric_complete["pv_kwh"] else None,
             "source": "HSEM_plan_slots",
             "solcast": solcast,
         },
