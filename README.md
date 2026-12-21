@@ -4,7 +4,7 @@ AEA is a read-only Home Assistant integration that combines the AEA Passiv archi
 
 ## Install with HACS
 
-Add this repository as a custom integration repository in HACS, choose a reviewed release, and install it. Updating AEA 1.0.4 to 1.1.0 preserves `/config/aea_passiv/archive.sqlite3`; do not install a second copy of the integration. Restart Home Assistant Core once, then add or open **AEA Energirådgiver** in Settings → Devices & services.
+Add this repository as a custom integration repository in HACS, choose a reviewed release, and install it. Updating AEA 1.1.0 to 1.2.0 preserves `/config/aea_passiv/archive.sqlite3`; do not install a second copy of the integration. Restart Home Assistant Core once, then add or open **AEA Energirådgiver** in Settings → Devices & services.
 
 The passive archive works without an API key. To enable advice, enter a dedicated OpenAI key in the integration options. The key is stored in the Home Assistant config entry. It is not shown in sensors or logs; Home Assistant backups may include it. Protect those backups.
 
@@ -12,7 +12,7 @@ The passive archive works without an API key. To enable advice, enter a dedicate
 
 - Passive, bounded local SQLite archive of HSEM plan versions, selected states, source provenance, and application observations.
 - Optional 24-hour Danish energy advice through the OpenAI Responses API with structured output and fact-reference validation.
-- 07:00 and 16:00 analysis, manual analysis, latest-valid-result retention, and a local monthly USD limit. Ordinary analyses stay disabled until the blind model comparison has been reviewed and a model selected.
+- 07:00 morning analysis, afternoon analysis when complete next-day published prices are available, bounded extra plan-change analysis, manual analysis, latest-valid-result retention, and a local monthly USD limit. Ordinary analyses stay disabled until the blind model comparison has been reviewed and a model selected.
 - One-time blind comparison button: three scenarios sent to Luna (`gpt-6-luna`) and Sol (`gpt-6.2-sol`), six calls maximum. Actual token use, reasoning tokens, estimated list cost, latency, and errors appear in a Home Assistant sensor. The comparison has a $1 cap within the same monthly budget and does not retry or resume after interruption.
 
 The comparison is manually started after the key is configured. Model A/B identities are stored separately and can be revealed with `aea_passiv.reveal_model_comparison` after review. Keep **Enable ordinary AI analyses after model selection** off until the model has been chosen. One fresh HSEM snapshot may replace the synthetic winter scenario when its input is complete; all fixture scenarios are labelled synthetic.
@@ -28,7 +28,7 @@ python -m unittest discover -s tests -v
 Build the reproducible HACS/release asset with:
 
 ```sh
-python tools/build_release.py --version 1.1.0
+python tools/build_release.py --version 1.2.0
 ```
 
 ## Data handling

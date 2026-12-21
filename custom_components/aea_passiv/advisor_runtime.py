@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 from pathlib import Path
@@ -26,7 +26,8 @@ from .advisor import (
 )
 from .budget import BudgetError, UsageLedger
 from .solar_history import SolarHistory
-from .collector import material_change, utc_now
+from .collector import utc_now
+from .dynamics import snapshot, changes, enrich, expires, same_day_success, tomorrow_ready, validate_timeless
 from .const import DOMAIN, EXPORT, HSEM, WORK_MODE
 from .openai_client import OpenAIRequestError, request_analysis
 
@@ -73,6 +74,9 @@ class AdvisorRuntime:
         self.debounce_task = None
         self.call_lock = asyncio.Lock()
         self.started = False
+        self.scheduled_success = {}
+        self.auto_last_at = None
+        self.plan_changed_since_analysis = False
 
     async def async_start(self):
         try:
@@ -83,6 +87,8 @@ class AdvisorRuntime:
             self.comparison_scenarios = []
         saved = await self.store.async_load() or {}
         self.ledger = UsageLedger(saved.get("ledger"))
+        self.scheduled_success = {k:v for k,v in (saved.get("scheduled_success") or {}).items() if k in ("morning","afternoon","material_hsem_change") and isinstance(v,str)} if isinstance(saved.get("scheduled_success"),dict) else {}
+        self.auto_last_at = saved.get("auto_last_at")
         last = saved.get("last_success")
         self.last_success = last if isinstance(last, dict) else None
         if "successful_calls" not in (saved.get("ledger") or {}):
@@ -105,9 +111,9 @@ class AdvisorRuntime:
 
         self.unsubscribers.extend([
             async_track_time_change(self.hass, self._morning, hour=7, minute=0, second=0),
-            async_track_time_change(self.hass, self._afternoon, hour=16, minute=0, second=0),
+            async_track_time_change(self.hass, self._afternoon, hour=list(range(13,22)), minute=[0,15,30,45], second=0),
             async_track_state_change_event(
-                self.hass, [WORK_MODE, EV_STATUS, TOMORROW_PRICES], self._state_changed),
+                self.hass, [WORK_MODE, TOMORROW_PRICES], self._state_changed),
         ])
         self.hass.services.async_register(DOMAIN, "generate_analysis", self.async_manual_generate)
         self.hass.services.async_register(DOMAIN, "run_model_comparison", self.async_run_model_comparison)
@@ -157,31 +163,52 @@ class AdvisorRuntime:
     def _afternoon(self, now):
         self.hass.async_create_task(self._run_or_wait_for_prices())
 
+    def _auto_allowed(self, reason):
+        now=utc_now().astimezone(self.zone)
+        if not self._options()["analysis_enabled"] or self.call_lock.locked():
+            return False
+        if same_day_success(self.scheduled_success.get(reason),now):
+            return False
+        from .quality import aware
+        previous=aware(self.auto_last_at)
+        if previous is not None and now-previous < timedelta(minutes=30):
+            return False
+        try:
+            self.ledger.check_schedule(now)
+        except BudgetError:
+            return False
+        if reason == "afternoon":
+            return now.hour >= 13 and tomorrow_ready(self.hass.states.get(TOMORROW_PRICES),now)
+        if reason == "material_hsem_change":
+            # Keep the third successful-analysis slot available for publication.
+            if not same_day_success(self.scheduled_success.get("afternoon"),now):
+                return False
+            drift=self.hass.states.get("sensor.hsem_degraded_mode_sensor")
+            if drift is None or drift.state != "ok": return False
+            latest=snapshot(self.hass.states.get(WORK_MODE),now)
+            delta=changes((self.last_success or {}).get("plan_snapshot"),latest,now)
+            return bool(delta and delta["material"])
+        return reason == "morning"
+
     async def _run_or_wait_for_prices(self):
-        state = self.hass.states.get(TOMORROW_PRICES)
-        if state is None or state.state != "on":
-            self.status = "waiting_for_tomorrow_prices"
-            self.last_error = "Næste dags offentliggjorte elpriser afventes."
-            await self._save()
-            self._notify()
-            return
-        await self.async_generate("afternoon")
+        if self._auto_allowed("afternoon"):
+            await self.async_generate("afternoon")
 
     @callback
     def _state_changed(self, event):
         entity_id = event.data.get("entity_id")
-        new = event.data.get("new_state")
-        old = event.data.get("old_state")
         if entity_id == TOMORROW_PRICES:
-            local_now = utc_now().astimezone(self.zone)
-            if new is not None and new.state == "on" and local_now.hour >= 16:
-                self.hass.async_create_task(self.async_generate("afternoon_prices_published"))
-            return
-        if entity_id == WORK_MODE and material_change(old, new, utc_now()):
-            self._debounce("material_hsem_change")
-        elif entity_id == EV_STATUS and new is not None and new.state == "on" and (
-                old is None or old.state != "on"):
-            self._debounce("ev_session_started")
+            if self._auto_allowed("afternoon"):
+                self._debounce("afternoon")
+        elif entity_id == WORK_MODE:
+            now=utc_now()
+            delta=changes((self.last_success or {}).get("plan_snapshot"),snapshot(self.hass.states.get(WORK_MODE),now),now)
+            changed=bool(delta and delta["material"])
+            if changed != self.plan_changed_since_analysis:
+                self.plan_changed_since_analysis=changed
+                self._notify()
+            if changed and self._auto_allowed("material_hsem_change"):
+                self._debounce("material_hsem_change")
 
     @callback
     def _debounce(self, reason):
@@ -192,7 +219,8 @@ class AdvisorRuntime:
     async def _debounced_generate(self, reason):
         try:
             await asyncio.sleep(60)
-            await self.async_generate(reason)
+            if self._auto_allowed(reason):
+                await self.async_generate(reason)
         except asyncio.CancelledError:
             raise
         finally:
@@ -328,6 +356,8 @@ class AdvisorRuntime:
         self._notify()
 
     async def async_generate(self, reason: str):
+        if reason != "manual" and not self._auto_allowed(reason):
+            return
         # A blind comparison is the only permitted API activity before the
         # owner chooses a model. This guard also covers manual service calls.
         if not self._options()["analysis_enabled"]:
@@ -364,6 +394,9 @@ class AdvisorRuntime:
                 return
             self.status = "running"
             self.last_error = None
+            if reason != "manual":
+                self.auto_last_at=utc_now().isoformat()
+                await self._save()
             self._notify()
             try:
                 diagnostic = await self.hass.services.async_call(
@@ -372,6 +405,10 @@ class AdvisorRuntime:
                 analysis_input = build_analysis_input(
                     diagnostic, self.hass.states.get, now=now,
                     timezone_name=self.hass.config.time_zone)
+                from types import SimpleNamespace
+                raw_slots = diagnostic.get("planner_output",{}).get("slots",[]) if isinstance(diagnostic,dict) else []
+                current_plan = snapshot(SimpleNamespace(state="plan",last_reported=now,attributes={"hourly_recommendations":raw_slots}), now)
+                enrich(analysis_input,self.last_success,current_plan,now,MAX_INPUT_BYTES,MAX_FACTS,reason)
                 history = await self.solar_history.get(now)
                 for k, day in history["days"].items():
                     comparison = day.get("comparison")
@@ -439,9 +476,12 @@ class AdvisorRuntime:
                     if response.get("response_error"):
                         raise ValueError(response["response_error"])
                     valid_ids = {item["id"] for item in analysis_input["facts"]}
-                    result = validate_response(response.get("result"), valid_ids)
+                    result = validate_timeless(validate_response(response.get("result"), valid_ids))
                     self.last_success = {
                         "result": result,
+                        "plan_snapshot": current_plan,
+                        "valid_until": expires(result, analysis_input["facts"], now),
+                        "advisor_version": "1.2",
                         "generated_at": utc_now().isoformat(),
                         "analysis_input_at": analysis_input["generated_at"],
                         "model": model,
@@ -451,6 +491,10 @@ class AdvisorRuntime:
                         "quality": analysis_input["quality"],
                     }
                     self.ledger.mark_success(utc_now().astimezone(self.zone))
+                    delta=changes(current_plan,snapshot(self.hass.states.get(WORK_MODE),utc_now()),utc_now())
+                    self.plan_changed_since_analysis=bool(delta and delta["material"])
+                    if reason in ("morning","afternoon","material_hsem_change"):
+                        self.scheduled_success[reason]=utc_now().isoformat()
                     self.status = "fresh"
                     self.last_error = None
                     await self._save()
@@ -493,7 +537,8 @@ class AdvisorRuntime:
                                      "last_success": self.last_success,
                                      "last_error": self.last_error,
                                      "status": self.status,
-                                     "comparison": self.comparison})
+                                     "comparison": self.comparison,
+                                     "scheduled_success": self.scheduled_success, "auto_last_at":self.auto_last_at})
 
     def _notify(self):
         from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -545,7 +590,7 @@ class AdvisorRuntime:
         else:
             freshness = "none"
         return {"status": self.status, "freshness": freshness,
-                "previous_analysis": bool(result and (self.status not in {"fresh","ready"} or freshness != "fresh")), "last_error": self.last_error,
+                "previous_analysis": bool(result and (self.status not in {"fresh","ready"} or freshness != "fresh" or self.plan_changed_since_analysis)), "plan_changed_since_analysis":self.plan_changed_since_analysis, "last_error": self.last_error,
                 "last_success": result, "age_hours": round(age_hours, 1) if age_hours is not None else None,
                 "budget": summary,
                 "comparison": self.comparison,

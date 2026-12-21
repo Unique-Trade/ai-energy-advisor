@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- Contextual advice with prior accepted analysis and material plan-change comparison.
+- Morning and published-next-day-price triggers, with bounded extra plan-change analysis.
+- Expiration and freshness metadata, persistent trigger deduplication and unchanged budget safeguards.
+
 ## 1.1.0 (test candidate, not deployed)
 
 - Bounded shared local solar archive reader; response-only action.

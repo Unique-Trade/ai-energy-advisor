@@ -57,7 +57,7 @@ class AeaAdviceSensor(SensorEntity):
         success = view["last_success"]
         attrs = {"status": view["status"], "freshness": view["freshness"],
                  "last_error": view["last_error"], "age_hours": view["age_hours"],
-                 "budget": view["budget"], "previous_analysis": view["previous_analysis"]}
+                 "budget": view["budget"], "previous_analysis": view["previous_analysis"],"plan_changed_since_analysis":view["plan_changed_since_analysis"]}
         if success:
             result = success["result"]
             attrs.update({
@@ -70,6 +70,9 @@ class AeaAdviceSensor(SensorEntity):
                 "uncertainty": result["uncertainty"],
                 "analysis_status": result["status"],
                 "generated_at": success["generated_at"],
+                "valid_until": success.get("valid_until"),
+                "advisor_version": success.get("advisor_version"),
+                "analysis_reason": success.get("reason"),
                 "analysis_input_at": success["analysis_input_at"],
                 "model": success["model"],
                 "token_usage": success["usage"],
