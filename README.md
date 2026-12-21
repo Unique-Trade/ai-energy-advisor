@@ -4,7 +4,7 @@ AEA is a read-only Home Assistant integration that combines the AEA Passiv archi
 
 ## Install with HACS
 
-Add this repository as a custom integration repository in HACS, choose a reviewed release, and install it. Updating AEA 1.0.0 to 1.0.1 preserves `/config/aea_passiv/archive.sqlite3`; do not install a second copy of the integration. Restart Home Assistant Core once, then add or open **AEA Energirådgiver** in Settings → Devices & services.
+Add this repository as a custom integration repository in HACS, choose a reviewed release, and install it. Updating AEA 1.0.4 to 1.1.0 preserves `/config/aea_passiv/archive.sqlite3`; do not install a second copy of the integration. Restart Home Assistant Core once, then add or open **AEA Energirådgiver** in Settings → Devices & services.
 
 The passive archive works without an API key. To enable advice, enter a dedicated OpenAI key in the integration options. The key is stored in the Home Assistant config entry. It is not shown in sensors or logs; Home Assistant backups may include it. Protect those backups.
 
@@ -28,7 +28,7 @@ python -m unittest discover -s tests -v
 Build the reproducible HACS/release asset with:
 
 ```sh
-python tools/build_release.py --version 1.0.1
+python tools/build_release.py --version 1.1.0
 ```
 
 ## Data handling
@@ -36,3 +36,5 @@ python tools/build_release.py --version 1.0.1
 AEA stores its database below Home Assistant's configuration directory. It only requests `hsem.export_diagnostics` with `write_file: false`, and reads Home Assistant state/events. OpenAI calls send only the compact 24-hour analysis input, with `store: false`; the API key is used only in the HTTPS authorization header and is not included in the prompt. The external AI service processes the supplied energy facts. The integration does not control energy devices or change HSEM configuration.
 
 See `CHANGELOG.md` for release history.
+
+The response-only `aea_passiv.solar_history` action reads a fixed local energy archive if present. Historical forecasts are returned only when captured before the target day; missing intervals remain missing. Back up the instance before updating and keep the previous version available for rollback.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 (test candidate, not deployed)
+
+- Bounded shared local solar archive reader; response-only action.
+- Request-specific grounded-reference schema and unchanged local validation.
+- 15-minute manual cooldown; separate accepted-analysis and attempted-analysis caps; persistent budget.
+- Explicit execution and historical-result status.
+
 ## 1.0.4
 
 - Filter HSEM plan slots to the rolling 24-hour horizon before applying the bounded slot limit.

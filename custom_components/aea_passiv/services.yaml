@@ -7,3 +7,6 @@ run_model_comparison:
 reveal_model_comparison:
   name: Reveal model comparison identities
   description: Reveal which model produced Model A and Model B after the blind review is complete.
+solar_history:
+  name: Read local energy archive
+  description: Return verified historic solar forecasts and measured DC production for yesterday and today only. No options, no hardware requests, no writes.

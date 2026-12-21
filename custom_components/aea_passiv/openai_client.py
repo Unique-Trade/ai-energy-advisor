@@ -8,7 +8,7 @@ from typing import Any
 import uuid
 
 from .advisor import (
-    INSTRUCTIONS, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, response_json_text,
+    INSTRUCTIONS, MAX_OUTPUT_TOKENS, schema_for_input, response_json_text,
     safe_response_error,
 )
 
@@ -44,7 +44,7 @@ async def request_analysis(session: Any, api_key: str, model: str, analysis_inpu
             "type": "json_schema",
             "name": "aea_energy_advice",
             "strict": True,
-            "schema": OUTPUT_SCHEMA,
+            "schema": schema_for_input(analysis_input),
         }},
     }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",

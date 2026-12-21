@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+from copy import deepcopy
 from typing import Any
 
 from .quality import aware, number, reading
@@ -43,6 +44,19 @@ OUTPUT_SCHEMA = {
     },
 }
 
+def schema_for_input(analysis_input):
+    """Constrain references to the actual request facts, not an unrestricted string."""
+    ids = sorted({row["id"] for row in analysis_input.get("facts", [])
+                  if isinstance(row, dict) and isinstance(row.get("id"), str)})
+    if not ids:
+        raise ValueError("analysis_input_no_facts")
+    schema = deepcopy(OUTPUT_SCHEMA)
+    schema["$defs"]["claim"]["properties"]["fact_ids"] = {
+        "type":"array", "minItems":1, "maxItems":6,
+        "items":{"type":"string", "enum":ids}}
+    return schema
+
+
 INSTRUCTIONS = """Du er AEA, en praktisk dansk energirådgiver. HSEM er den autoritative
 energistyring; AEA forklarer og rådgiver, men ændrer aldrig HSEM's beslutninger.
 
@@ -50,7 +64,7 @@ Skriv en sammenhængende, naturlig beskrivelse af energisituationen de næste 24
 timer. Forklar kort, hvorfor HSEM's valgte strategi giver mening ud fra de
 medsendte fakta, hvordan batteriet forventes brugt, og hvad sol, husforbrug og
 elpriser betyder i praksis. Brug konkrete tidspunkter, energimængder og priser,
-når de findes og hjælper Jannik med en beslutning. Undgå at gentage tal, der
+når de findes og hjælper brugeren med en beslutning. Undgå at gentage tal, der
 ikke bidrager til rådet, og undgå generelle fyldformuleringer.
 
 Vurder bilopladning konkret ud fra de beregnede ladevinduer og kendte priser.
@@ -62,14 +76,14 @@ Hvis data ikke understøtter et sikkert råd, sig kort hvad der mangler.
 Skeln mellem målte værdier, offentliggjorte priser, prognoser og HSEM's
 planlagte handlinger. Brug kun oplysninger og fact-id'er i input. Opfind ikke
 tal, årsager eller forklaringer på HSEM's valg. Hvis driften ser normal og
-fornuftig ud, må du konkludere, at Jannik ikke behøver gøre noget. Nævn kun
+fornuftig ud, må du konkludere, at brugeren ikke behøver gøre noget. Nævn kun
 forhold, som faktisk kræver opmærksomhed eller handling; gentag ikke forbehold.
 
 Hvis datakvaliteten er delvis, begræns kun de konklusioner, som påvirkes, og
 beskriv usikkerheden enkelt. Hvis input markerer synthetic_test_only, gør
 tydeligt opmærksom på, at det er et syntetisk eksempel og ikke aktuelle
 husdata. Headline, narrative, EV-råd, usikkerhed og hver påstand skal have
-mindst ét gyldigt fact_id. Returnér kun data efter det angivne JSON Schema."""
+1–6 gyldige fact_ids fra facts[].id, også i narrative. Vælg de mest relevante referencer; brug hverken etiketter, entitetsnavne eller selvopfundne ID’er. Historiske solmålinger er DC, og målegrænsen kan afvige fra Solcast. Returnér kun data efter det angivne JSON Schema."""
 
 
 def _entity_value(state: Any, at: datetime, max_age: int = 180) -> dict[str, Any]:

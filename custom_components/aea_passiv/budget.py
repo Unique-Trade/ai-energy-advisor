@@ -35,7 +35,7 @@ class UsageLedger:
         legacy_test_times.extend(row.get("at") for row in self.reservations.values()
                                  if row.get("test") and isinstance(row.get("at"), str))
         legacy_test_times = [self._parse(value) for value in legacy_test_times]
-        legacy_test_times = [value for value in legacy_test_times if value is not None]
+        legacy_test_times = [value for value in legacy_test_times if value is not None] if "test_calls" not in state else []
         ordinary_calls = []
         for raw in calls:
             parsed = self._parse(raw)
@@ -48,6 +48,9 @@ class UsageLedger:
                 legacy_test_times.pop(match)
         self.calls = ordinary_calls[-120:]
         self.test_calls = self.test_calls[-120:]
+        # Pre-1.1 timestamps cannot distinguish accepted/rejected responses.
+        # Preserve these conservatively until the calendar day rolls over.
+        self.successful_calls = [x for x in state.get("successful_calls", self.calls) if isinstance(x,str)][-120:]
 
     @staticmethod
     def month_key(now: datetime) -> str:
@@ -76,7 +79,7 @@ class UsageLedger:
                 enforce_schedule: bool = True, max_daily: int = 3,
                 min_interval_hours: int = 4, attempts: int = 2,
                 max_output_tokens: int = MAX_OUTPUT_TOKENS,
-                record_analysis: bool = True) -> tuple[str, float]:
+                record_analysis: bool = True, manual: bool = False) -> tuple[str, float]:
         if now.tzinfo is None or now.utcoffset() is None:
             raise BudgetError("clock_invalid")
         month = self.month_key(now)
@@ -91,14 +94,10 @@ class UsageLedger:
             raise BudgetError("monthly_budget_exhausted")
 
         cutoff = now - timedelta(days=2)
-        recent = [self._parse(item) for item in self.calls]
-        recent = [item for item in recent if item is not None and item >= cutoff]
-        self.calls = [item.isoformat() for item in recent]
+        self.calls = [x for x in self.calls if (self._parse(x) or cutoff-timedelta(days=1)) >= cutoff]
+        self.successful_calls = [x for x in self.successful_calls if (self._parse(x) or cutoff-timedelta(days=1)) >= cutoff]
         if enforce_schedule and record_analysis:
-            if len([item for item in recent if item.date() == now.date()]) >= max_daily:
-                raise BudgetError("daily_call_limit")
-            if recent and now - max(recent) < timedelta(hours=min_interval_hours):
-                raise BudgetError("minimum_interval")
+            self.check_schedule(now, manual=manual, max_daily=max_daily, min_interval_hours=min_interval_hours)
 
         reservation_id = uuid.uuid4().hex
         self.reservations[reservation_id] = {
@@ -108,6 +107,31 @@ class UsageLedger:
         if record_analysis:
             (self.test_calls if test else self.calls).append(now.isoformat())
         return reservation_id, reserve
+
+    def migrate_success_history(self, last_success):
+        """For 1.0.x, any attempts after the last accepted result were not successes."""
+        if last_success is None:
+            self.successful_calls = []
+            return
+        accepted_at = self._parse(last_success.get("generated_at"))
+        if accepted_at is not None:
+            self.successful_calls = [raw for raw in self.successful_calls
+                                     if (t := self._parse(raw)) is not None and t <= accepted_at]
+
+    def check_schedule(self, now, *, manual=False, max_daily=3, min_interval_hours=4):
+        recent = [t for x in self.calls if (t := self._parse(x)) is not None]
+        successes = [t for x in self.successful_calls if (t := self._parse(x)) is not None]
+        if sum(t.astimezone(now.tzinfo).date()==now.date() for t in successes) >= max_daily:
+            raise BudgetError("daily_call_limit")
+        if sum(t.astimezone(now.tzinfo).date()==now.date() for t in recent) >= 8:
+            raise BudgetError("daily_attempt_limit")
+        cooldown = timedelta(minutes=15) if manual else timedelta(hours=min_interval_hours)
+        if recent and now-max(recent) < cooldown:
+            raise BudgetError("minimum_interval")
+
+    def mark_success(self, now):
+        self.successful_calls.append(now.isoformat())
+        self.successful_calls = self.successful_calls[-120:]
 
     def settle(self, reservation_id: str, model: str, usage: dict, now: datetime) -> dict:
         reservation = self.reservations.get(reservation_id)
@@ -142,7 +166,9 @@ class UsageLedger:
         cap = test_budget if test else monthly_budget
         spent = self._spent(month, test=test)
         reserved = self._reserved(month, test=test)
-        month_prefix = month + "-"
+        successes = [t for x in self.successful_calls if (t := self._parse(x)) is not None and t.astimezone(now.tzinfo).date()==now.date()]
+        recent = [t for x in self.calls if (t := self._parse(x)) is not None]
+        next_manual = max(recent)+timedelta(minutes=15) if recent else None
         call_times = self.test_calls if test else self.calls
         today = [self._parse(item) for item in call_times]
         today = [item for item in today if item is not None and item.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d")]
@@ -150,6 +176,8 @@ class UsageLedger:
                 "reserved_usd": round(reserved, 6),
                 "remaining_usd": round(max(0.0, cap - spent - reserved), 6),
                 "budget_usd": cap, "calls_today": len(today),
+                "successful_analyses_today": len(successes), "attempt_limit_daily": 8,
+                "next_manual_at": next_manual.isoformat() if next_manual else None,
                 "last_analysis_at": max(today).isoformat() if today else None,
                 "reasoning_tokens_month": sum(
                     int(item.get("reasoning_tokens", 0)) for item in self.usage
@@ -160,4 +188,4 @@ class UsageLedger:
     def as_dict(self) -> dict:
         return {"spent_by_month": self.spent, "reservations": self.reservations,
                 "calls": self.calls[-120:], "test_calls": self.test_calls[-120:],
-                "usage": self.usage[-200:]}
+                "usage": self.usage[-200:], "successful_calls": self.successful_calls[-120:]}

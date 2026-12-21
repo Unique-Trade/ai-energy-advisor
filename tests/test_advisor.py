@@ -395,7 +395,7 @@ class FakeSession:
 class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_responses_api_request_is_schema_constrained_and_not_stored(self):
         session = FakeSession()
-        result = await request_analysis(session, "secret-test-value", "gpt-6-luna", {"facts": []},
+        result = await request_analysis(session, "secret-test-value", "gpt-6-luna", {"facts": [{"id":"charge"}]},
                                         max_output_tokens=450, max_attempts=1,
                                         instructions="blind test instructions")
         self.assertEqual(result["response_id"], "resp-test")
@@ -403,6 +403,9 @@ class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
         body = session.calls[0][1]["json"]
         self.assertFalse(body["store"])
         self.assertTrue(body["text"]["format"]["strict"])
+        refs=body["text"]["format"]["schema"]["$defs"]["claim"]["properties"]["fact_ids"]
+        self.assertEqual(refs["items"]["enum"],["charge"])
+        self.assertEqual((refs["minItems"],refs["maxItems"]),(1,6))
         self.assertEqual(body["model"], "gpt-6-luna")
         self.assertEqual(body["max_output_tokens"], 450)
         self.assertEqual(body["instructions"], "blind test instructions")

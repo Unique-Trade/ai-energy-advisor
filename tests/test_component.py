@@ -329,7 +329,7 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
             return native(datetime.now(UTC))
 
         module_stub = {
-            "homeassistant.core": SimpleNamespace(callback=lambda f: f),
+            "homeassistant.core": SimpleNamespace(callback=lambda f: f, SupportsResponse=SimpleNamespace(ONLY="only")),
             "homeassistant.exceptions": SimpleNamespace(ConfigEntryNotReady=ValueError),
             "homeassistant.helpers.event": SimpleNamespace(
                 async_track_state_change_event=subscribe, async_track_time_interval=subscribe,
@@ -339,14 +339,15 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
             "homeassistant.helpers.storage": SimpleNamespace(Store=FakeStore),
         }
         with patch.dict(sys.modules, module_stub):
+            registered = {}
             from custom_components.aea_passiv import async_setup_entry, async_unload_entry
             from custom_components.aea_passiv import backup
             hass = SimpleNamespace(
                 data={}, config=SimpleNamespace(path=lambda *p: str(Path(temp.name).joinpath(*p)),
                                                time_zone=ZONE.key),
                 services=SimpleNamespace(has_service=lambda *p: True, async_call=call,
-                                         async_register=lambda *a, **k: None,
-                                         async_remove=lambda *a, **k: None),
+                                         async_register=lambda d, a, fn, **k: registered.update({(d,a):(fn,k)}),
+                                         async_remove=lambda d,a: registered.pop((d,a),None)),
                 states=SimpleNamespace(get=lambda k: None), async_add_executor_job=asyncio.to_thread,
                 config_entries=SimpleNamespace(
                     async_forward_entry_setups=lambda *a: asyncio.sleep(0),
@@ -359,6 +360,12 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
                                     options={}, data={}, entry_id="test")
             self.assertTrue(await async_setup_entry(hass, entry))
             runtime = hass.data[DOMAIN]
+            action, kwargs = registered[(DOMAIN,"solar_history")]
+            self.assertEqual(kwargs["supports_response"],"only")
+            async def canned_history(now):
+                return {"days":{},"status":"fixture"}
+            runtime.advisor.solar_history.get = canned_history
+            self.assertEqual(await action(SimpleNamespace(data={})),{"days":{},"status":"fixture"})
             for _ in range(100):
                 if calls:
                     break
@@ -367,12 +374,55 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
                 ("hsem", "export_diagnostics", {"write_file": False},
                  {"blocking": True, "return_response": True}),
             ])
+            # Exercise the actual runtime status/validation/accounting path with
+            # deterministic clock, saved state and a fake API, never a real call.
+            from custom_components.aea_passiv import advisor_runtime as ar
+            from datetime import timedelta
+            advisor=runtime.advisor
+            clock=[datetime(2026,12,20,11,tzinfo=UTC)]
+            events=[]; persisted=[]
+            advisor._notify=lambda: events.append(advisor.status)
+            async def save(value):
+                persisted.append(value)
+            advisor.store.async_save=save
+            advisor._options=lambda: {"analysis_enabled":True,"model":"gpt-6-luna","api_key":"test-only","monthly_budget_usd":5.0}
+            claim={"text":"Faktabaseret råd","fact_ids":["test"]}
+            valid={"status":"ok","headline":claim,"narrative":claim.copy(),"ev_advice":claim,"next_24h":[],"attention":[],"uncertainty":[]}
+            invalid={**valid,"narrative":{"text":"Ugyldigt svar","fact_ids":["falsk"]}}
+            responses=[valid,invalid,invalid,valid]
+            async def fake_request(*args,**kwargs):
+                return {"result":responses.pop(0),"usage":{"input_tokens":100,"output_tokens":20},"response_id":"fake"}
+            def fake_input(*args,**kwargs):
+                return {"generated_at":clock[0].isoformat(),"quality":{},"facts":[{"id":"test"}]}
+            with patch.object(ar,"utc_now",lambda:clock[0]),patch.object(ar,"build_analysis_input",fake_input),patch.object(ar,"request_analysis",fake_request):
+                await advisor.async_generate("manual")
+                self.assertEqual(advisor.status,"fresh")
+                self.assertIn("running",events)
+                old=advisor.last_success
+                clock[0]+=timedelta(minutes=15)
+                await advisor.async_generate("manual")
+                self.assertEqual(advisor.status,"response_rejected")
+                self.assertEqual(advisor.last_success,old)
+                self.assertTrue(advisor.view()["previous_analysis"])
+                self.assertEqual(advisor.view()["budget"]["successful_analyses_today"],1)
+                clock[0]+=timedelta(minutes=14)
+                await advisor.async_generate("manual")
+                self.assertEqual(advisor.status,"minimum_interval")
+                clock[0]+=timedelta(minutes=1)
+                await advisor.async_generate("manual")
+                self.assertEqual(advisor.status,"fresh")
+                self.assertEqual(advisor.view()["budget"]["successful_analyses_today"],2)
+                self.assertEqual(advisor.view()["budget"]["calls_today"],3)
+                self.assertEqual(len(responses),0)
+                self.assertEqual(persisted[-1]["status"],"fresh")
+                self.assertGreater(advisor.view()["budget"]["spent_usd"],0)
             await backup.async_pre_backup(hass)
             self.assertFalse(runtime.collector.writable.is_set())
             self.assertFalse(await async_unload_entry(hass, entry))
             await backup.async_post_backup(hass)
             self.assertTrue(await async_unload_entry(hass, entry))
             self.assertNotIn(DOMAIN, hass.data)
+            self.assertNotIn((DOMAIN,"solar_history"),registered)
             self.assertEqual(sum(cancelled for _, cancelled in hooks), 6)
 
 

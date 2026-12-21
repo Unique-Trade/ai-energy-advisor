@@ -10,7 +10,7 @@ import secrets
 import time
 from zoneinfo import ZoneInfo
 
-from homeassistant.core import callback
+from homeassistant.core import callback, SupportsResponse
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import (
     async_track_state_change_event,
@@ -19,12 +19,13 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 
 from .advisor import (
-    INSTRUCTIONS, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, MODELS,
+    INSTRUCTIONS, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, MAX_FACTS, MODELS, schema_for_input,
     build_analysis_input, response_retryable, retry_instruction,
     retry_failure_summary, retry_output_limit, safe_response_error,
     transient_api_error, validate_response,
 )
 from .budget import BudgetError, UsageLedger
+from .solar_history import SolarHistory
 from .collector import material_change, utc_now
 from .const import DOMAIN, EXPORT, HSEM, WORK_MODE
 from .openai_client import OpenAIRequestError, request_analysis
@@ -59,6 +60,7 @@ class AdvisorRuntime:
         self.comparison_key_store = Store(hass, 1, COMPARISON_KEY_STORE)
         self.http = async_get_clientsession(hass)
         self.zone = ZoneInfo(hass.config.time_zone)
+        self.solar_history = SolarHistory(hass, self.zone)
         self.ledger = UsageLedger()
         self.last_success = None
         self.status = "starting"
@@ -83,6 +85,8 @@ class AdvisorRuntime:
         self.ledger = UsageLedger(saved.get("ledger"))
         last = saved.get("last_success")
         self.last_success = last if isinstance(last, dict) else None
+        if "successful_calls" not in (saved.get("ledger") or {}):
+            self.ledger.migrate_success_history(self.last_success)
         self.last_error = saved.get("last_error") if isinstance(saved.get("last_error"), str) else None
         comparison = saved.get("comparison")
         self.comparison = comparison if isinstance(comparison, dict) else None
@@ -94,7 +98,10 @@ class AdvisorRuntime:
             self.comparison["status"] = "interrupted_after_restart"
             self.comparison["last_error"] = "HA genstartede under sammenligningen; testen genoptages ikke automatisk."
             await self._save()
-        self.status = "ready" if self.last_success else "waiting_for_first_analysis"
+        self.status = saved.get("status") or ("response_rejected" if self.last_error else "ready" if self.last_success else "waiting_for_first_analysis")
+        if self.status == "running":
+            self.status = "interrupted_after_restart"
+            self.last_error = "Analyse afbrudt af genstart. Budgetreservation bevares."
 
         self.unsubscribers.extend([
             async_track_time_change(self.hass, self._morning, hour=7, minute=0, second=0),
@@ -105,6 +112,8 @@ class AdvisorRuntime:
         self.hass.services.async_register(DOMAIN, "generate_analysis", self.async_manual_generate)
         self.hass.services.async_register(DOMAIN, "run_model_comparison", self.async_run_model_comparison)
         self.hass.services.async_register(DOMAIN, "reveal_model_comparison", self.async_reveal_model_comparison)
+        self.hass.services.async_register(DOMAIN, "solar_history", self.async_solar_history,
+                                          supports_response=SupportsResponse.ONLY)
         self.started = True
 
     async def async_stop(self):
@@ -118,10 +127,17 @@ class AdvisorRuntime:
             self.debounce_task = None
         if self.hass.services.has_service(DOMAIN, "generate_analysis"):
             self.hass.services.async_remove(DOMAIN, "generate_analysis")
-        for service in ("run_model_comparison", "reveal_model_comparison"):
+        for service in ("run_model_comparison", "reveal_model_comparison", "solar_history"):
             if self.hass.services.has_service(DOMAIN, service):
                 self.hass.services.async_remove(DOMAIN, service)
         self.started = False
+
+    async def async_solar_history(self, call):
+        # Authenticated HA action; the caller cannot specify a path or date range.
+        if call.data:
+            from homeassistant.exceptions import HomeAssistantError
+            raise HomeAssistantError("Denne læsefunktion modtager ingen parametre")
+        return await self.solar_history.get(utc_now())
 
     def _options(self):
         options = self.entry.options
@@ -250,7 +266,7 @@ class AdvisorRuntime:
             self.comparison["scenarios"].append(row)
             for label, model in (("model_a", model_a), ("model_b", model_b)):
                 payload = json.dumps(scenario, ensure_ascii=False, separators=(",", ":"))
-                request_bytes = len((COMPARISON_INSTRUCTIONS + payload).encode("utf-8"))
+                request_bytes = len((COMPARISON_INSTRUCTIONS + payload).encode("utf-8")) + 4096
                 now = utc_now()
                 try:
                     reservation, _ = self.ledger.reserve(
@@ -339,14 +355,35 @@ class AdvisorRuntime:
                 self._notify()
                 return
             try:
+                self.ledger.check_schedule(utc_now().astimezone(self.zone), manual=reason=="manual")
+            except BudgetError as err:
+                self.status = err.code
+                self.last_error = self._budget_message(err.code, manual=reason=="manual")
+                await self._save()
+                self._notify()
+                return
+            self.status = "running"
+            self.last_error = None
+            self._notify()
+            try:
                 diagnostic = await self.hass.services.async_call(
                     HSEM, EXPORT, {"write_file": False}, blocking=True, return_response=True)
                 now = utc_now()
                 analysis_input = build_analysis_input(
                     diagnostic, self.hass.states.get, now=now,
                     timezone_name=self.hass.config.time_zone)
+                history = await self.solar_history.get(now)
+                for k, day in history["days"].items():
+                    comparison = day.get("comparison")
+                    if comparison and len(analysis_input["facts"]) < MAX_FACTS:
+                        fact = {"id":"solar_history_"+k.replace("-",""),"kind":"historical_comparison",
+                                "label":"Historisk Solcast vs. målt DC-produktion (samme periode)", "value":comparison}
+                        analysis_input["facts"].append(fact)
+                        if len(json.dumps(analysis_input,ensure_ascii=False,separators=(",",":")).encode()) > MAX_INPUT_BYTES:
+                            analysis_input["facts"].pop()
+                schema_for_input(analysis_input)
                 request_bytes = len((INSTRUCTIONS + json.dumps(
-                    analysis_input, ensure_ascii=False, separators=(",", ":"))).encode("utf-8"))
+                    analysis_input, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")) + 4096
                 if request_bytes > MAX_INPUT_BYTES + 12_000:
                     raise ValueError("analysis_input_too_large")
             except Exception as err:
@@ -360,10 +397,10 @@ class AdvisorRuntime:
                 reservation, _ = self.ledger.reserve(
                     model, request_bytes, now.astimezone(self.zone), opts["monthly_budget_usd"],
                     enforce_schedule=(reason != "comparison"), max_daily=3,
-                    min_interval_hours=4, attempts=1, max_output_tokens=MAX_OUTPUT_TOKENS)
+                    min_interval_hours=4, attempts=1, max_output_tokens=MAX_OUTPUT_TOKENS, manual=reason=="manual")
             except BudgetError as err:
                 self.status = err.code
-                self.last_error = self._budget_message(err.code)
+                self.last_error = self._budget_message(err.code, manual=reason=="manual")
                 await self._save()
                 self._notify()
                 return
@@ -376,7 +413,7 @@ class AdvisorRuntime:
                                         INSTRUCTIONS + "\n" + retry_instruction(attempt_code))
                 if attempt:
                     retry_bytes = len((attempt_instructions + json.dumps(
-                        analysis_input, ensure_ascii=False, separators=(",", ":"))).encode("utf-8"))
+                        analysis_input, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")) + 4096
                     try:
                         reservation, _ = self.ledger.reserve(
                             model, retry_bytes, utc_now().astimezone(self.zone),
@@ -413,6 +450,7 @@ class AdvisorRuntime:
                         "usage": usage_record,
                         "quality": analysis_input["quality"],
                     }
+                    self.ledger.mark_success(utc_now().astimezone(self.zone))
                     self.status = "fresh"
                     self.last_error = None
                     await self._save()
@@ -454,6 +492,7 @@ class AdvisorRuntime:
         await self.store.async_save({"ledger": self.ledger.as_dict(),
                                      "last_success": self.last_success,
                                      "last_error": self.last_error,
+                                     "status": self.status,
                                      "comparison": self.comparison})
 
     def _notify(self):
@@ -481,11 +520,12 @@ class AdvisorRuntime:
         }.get(code, "OpenAI-kaldet fejlede; seneste gyldige analyse bevares.")
 
     @staticmethod
-    def _budget_message(code):
+    def _budget_message(code, *, manual=False):
         return {
             "monthly_budget_exhausted": "Det lokale månedlige API-budget er nået.",
-            "daily_call_limit": "Dagens grænse på tre analyser er nået.",
-            "minimum_interval": "Der skal gå mindst fire timer mellem analyser.",
+            "daily_call_limit": "Dagens grænse på tre godkendte analyser er nået.",
+            "daily_attempt_limit": "Dagens sikkerhedsgrænse på otte analyseforsøg er nået.",
+            "minimum_interval": ("Der skal gå mindst 15 minutter mellem manuelle analyseforsøg." if manual else "Der skal gå mindst fire timer mellem automatiske analyseforsøg."),
         }.get(code, "API-kaldet blev stoppet af budgetkontrollen.")
 
     def view(self):
@@ -496,15 +536,16 @@ class AdvisorRuntime:
         if result:
             stamp = datetime.fromisoformat(result["generated_at"])
             age_hours = max(0, (now - stamp.astimezone(self.zone)).total_seconds() / 3600)
-        if result and age_hours is not None and age_hours >= 30:
+        if result and age_hours is not None and age_hours >= 4:
             freshness = "stale"
-        elif result and age_hours is not None and age_hours >= 18:
+        elif result and age_hours is not None and age_hours >= 2:
             freshness = "aging"
         elif result:
             freshness = "fresh"
         else:
             freshness = "none"
-        return {"status": self.status, "freshness": freshness, "last_error": self.last_error,
+        return {"status": self.status, "freshness": freshness,
+                "previous_analysis": bool(result and (self.status not in {"fresh","ready"} or freshness != "fresh")), "last_error": self.last_error,
                 "last_success": result, "age_hours": round(age_hours, 1) if age_hours is not None else None,
                 "budget": summary,
                 "comparison": self.comparison,
