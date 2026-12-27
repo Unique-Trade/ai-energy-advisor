@@ -1,10 +1,13 @@
 # Changelog
 
-## 1.2.0
+## 1.3.0
 
-- Contextual advice with prior accepted analysis and material plan-change comparison.
-- Morning and published-next-day-price triggers, with bounded extra plan-change analysis.
-- Expiration and freshness metadata, persistent trigger deduplication and unchanged budget safeguards.
+- Replaced the change-since-last-analysis report with a natural Danish rolling Energibriefing about recent operation and the next 24 hours.
+- Added fixed local-time briefing slots at 06:00, 10:00, 14:00, 18:00, and 22:00; retained the manual refresh action and latest-valid-result retention.
+- Raised the configurable local monthly budget ceiling to USD 9 and allowed six accepted analyses per day for the five scheduled briefings plus one manual briefing.
+- Compactly summarize HSEM flows, complete three-hour low/high price periods, charge windows, solar and EV context instead of sending all 96 raw plan and price rows to the model. Incomplete intervals remain explicitly incomplete.
+- Include the local time and configured time zone so the narrative can match the day's progression.
+- Include fresh master/slave DC measurements with units and quality, and preserve the existing local archive, solar history reader, budget ledger, and backup hooks. No HSEM or device control was added.
 
 ## 1.1.0 (test candidate, not deployed)
 

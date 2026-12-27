@@ -18,7 +18,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
 class AeaAdviceSensor(SensorEntity):
     _attr_has_entity_name = True
-    _attr_name = "Energirådgivning"
+    _attr_name = "Energibriefing"
     _attr_icon = "mdi:home-lightning-bolt-outline"
     _attr_entity_category = None
     _attr_unique_id = "energy_advice"

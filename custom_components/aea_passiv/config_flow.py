@@ -54,8 +54,8 @@ class AeaPassivOptionsFlow(config_entries.OptionsFlowWithReload):
                     {"label": "Sol (gpt-6.2-sol)", "value": "gpt-6.2-sol"},
                 ], "mode": "dropdown"}
             }),
-            vol.Required("monthly_budget_usd", default=current.get("monthly_budget_usd", 5.0)): selector({
-                "number": {"min": 0.1, "max": 5, "step": 0.1, "mode": "box"}
+            vol.Required("monthly_budget_usd", default=current.get("monthly_budget_usd", 9.0)): selector({
+                "number": {"min": 0.1, "max": 9, "step": 0.1, "mode": "box"}
             }),
             vol.Required("analysis_enabled", default=current.get("analysis_enabled", False)): selector({
                 "boolean": {}

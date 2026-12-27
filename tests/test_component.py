@@ -284,7 +284,7 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
             from custom_components.aea_passiv.config_flow import AeaPassivConfigFlow, AeaPassivOptionsFlow
 
             entry = SimpleNamespace(options={
-                "api_key": "stored-secret", "model": "gpt-6.2-sol",
+                "api_key": "stored-test-key", "model": "gpt-6.2-sol",
                 "monthly_budget_usd": 5.0, "analysis_enabled": False,
             })
             flow = AeaPassivConfigFlow.async_get_options_flow(entry)
@@ -297,7 +297,7 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
                 "model": "gpt-6-luna", "monthly_budget_usd": 4.0,
                 "analysis_enabled": False, "api_key": "", "clear_api_key": False,
             })
-            self.assertEqual(result["data"]["api_key"], "stored-secret")
+            self.assertEqual(result["data"]["api_key"], "stored-test-key")
             self.assertEqual(result["data"]["model"], "gpt-6-luna")
             self.assertEqual(result["data"]["monthly_budget_usd"], 4.0)
             self.assertFalse(result["data"]["analysis_enabled"])
@@ -360,6 +360,8 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
                                     options={}, data={}, entry_id="test")
             self.assertTrue(await async_setup_entry(hass, entry))
             runtime = hass.data[DOMAIN]
+            self.assertEqual(runtime.advisor._options()["monthly_budget_usd"], 9.0)
+            self.assertEqual(runtime.advisor._options()["model"], "gpt-6.2-sol")
             action, kwargs = registered[(DOMAIN,"solar_history")]
             self.assertEqual(kwargs["supports_response"],"only")
             async def canned_history(now):
@@ -416,53 +418,36 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(responses),0)
                 self.assertEqual(persisted[-1]["status"],"fresh")
                 self.assertGreater(advisor.view()["budget"]["spent_usd"],0)
-            # Actual runtime: two scheduled successes are protected; an unchanged plan,
-            # incomplete price day and duplicate event do not use the third slot.
+            # Actual runtime: exactly five named local slots run once each. Missing
+            # next-day publication and unchanged HSEM state do not suppress a briefing.
             from custom_components.aea_passiv.budget import UsageLedger
-            from custom_components.aea_passiv.quality import expected_prices
             from test_advisor import diagnostic as full_diagnostic
             advisor.ledger=UsageLedger()
             advisor.last_success=None
             advisor.scheduled_success={}
             advisor.auto_last_at=None
-            clock[0]=datetime(2026,12,21,6,tzinfo=UTC) # 07 local
+            clock[0]=datetime(2026,12,21,5,tzinfo=UTC) # 06 local
             stable_origin=clock[0]
             plan=[*full_diagnostic(stable_origin)["planner_output"]["slots"]]
             async def diag(*args,**kwargs):
                 return {"planner_output":{"slots":plan}}
             hass.services.async_call=diag
-            prices=[]
             def current_state(key):
                 if key==ar.WORK_MODE:return state(key,"ok",at=clock[0],attributes={"hourly_recommendations":plan})
-                if key==ar.TOMORROW_PRICES:return state(key,"on",at=clock[0],attributes={"prices":prices})
                 if key=="sensor.hsem_degraded_mode_sensor":return state(key,"ok",at=clock[0])
                 return None
             hass.states.get=current_state
-            responses[:]=[valid,valid,valid]
+            responses[:]=[valid,valid,valid,valid,valid]
             with patch.object(ar,"utc_now",lambda:clock[0]),patch.object(ar,"build_analysis_input",fake_input),patch.object(ar,"request_analysis",fake_request):
-                await advisor.async_generate("morning")
-                self.assertEqual(advisor.status,"fresh")
-                self.assertFalse(advisor._auto_allowed("material_hsem_change"))
-                clock[0]+=timedelta(hours=6)
-                await advisor._run_or_wait_for_prices()
-                self.assertEqual(len(responses),2) # missing prices
-                tomorrow=clock[0].astimezone(ZONE).date()+timedelta(days=1)
-                prices.extend({"start":t.isoformat(),"end":(t+timedelta(minutes=15)).isoformat(),"price":0} for t in expected_prices(tomorrow,ZONE))
-                await advisor._run_or_wait_for_prices()
-                self.assertEqual(len(responses),1)
-                await advisor._run_or_wait_for_prices()
-                self.assertEqual(len(responses),1) # duplicate publication
-                clock[0]+=timedelta(hours=4)
-                self.assertFalse(advisor._auto_allowed("material_hsem_change"))
-                future=[r for r in plan if datetime.fromisoformat(r["start"])>=clock[0]]
-                for r in future[2:4]:
-                    r["recommendation"]="batteries_charge_grid";r["batteries_charged_kwh"]=2
-                self.assertTrue(advisor._auto_allowed("material_hsem_change"))
-                await advisor.async_generate("material_hsem_change")
+                for local_hour, reason in zip(ar.BRIEFING_HOURS, ar.SCHEDULED_REASONS):
+                    clock[0]=datetime(2026,12,21,local_hour-1,tzinfo=UTC)
+                    self.assertTrue(advisor._auto_allowed(reason))
+                    await advisor.async_generate(reason)
+                    self.assertEqual(advisor.status,"fresh")
+                    self.assertFalse(advisor._auto_allowed(reason))
                 self.assertEqual(len(responses),0)
-                self.assertFalse(advisor._auto_allowed("material_hsem_change"))
-                self.assertEqual(advisor.view()["budget"]["successful_analyses_today"],3)
-                self.assertEqual(set(persisted[-1]["scheduled_success"]),{"morning","afternoon","material_hsem_change"})
+                self.assertEqual(advisor.view()["budget"]["successful_analyses_today"],5)
+                self.assertEqual(set(persisted[-1]["scheduled_success"]),set(ar.SCHEDULED_REASONS))
             await backup.async_pre_backup(hass)
             self.assertFalse(runtime.collector.writable.is_set())
             self.assertFalse(await async_unload_entry(hass, entry))
@@ -470,7 +455,9 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await async_unload_entry(hass, entry))
             self.assertNotIn(DOMAIN, hass.data)
             self.assertNotIn((DOMAIN,"solar_history"),registered)
-            self.assertEqual(sum(cancelled for _, cancelled in hooks), 6)
+            self.assertEqual(sum(getattr(fn, "__name__", "") == "_scheduled_briefing"
+                                 for fn, _ in hooks), 5)
+            self.assertTrue(all(cancelled for _, cancelled in hooks))
 
 
 if __name__ == "__main__":

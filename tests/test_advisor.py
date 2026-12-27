@@ -48,6 +48,9 @@ def diagnostic(now=NOW, *, publish_hours=24, include_prices=True):
             "charge_windows": [{"start": (now + timedelta(hours=3)).isoformat(),
                                 "end": (now + timedelta(hours=4)).isoformat(),
                                 "recommendation": "batteries_charge_grid", "total_energy_kwh": 4}],
+            "discharge_windows": [{"start": (now + timedelta(hours=17)).isoformat(),
+                                   "end": (now + timedelta(hours=20)).isoformat(),
+                                   "recommendation": "batteries_discharge", "total_energy_kwh": 8}],
             "data_quality": {"is_complete": True, "tomorrow_price_missing_hours": []},
             "missing_inputs": [], "warnings": [],
             "explanation": {"summary": "HSEM flytter opladning til billigere timer.",
@@ -69,6 +72,8 @@ class AdvisorInputTests(unittest.TestCase):
         result = build_analysis_input(diagnostic(), states.get, now=NOW,
                                       timezone_name="Europe/Copenhagen")
         self.assertEqual(result["schema_version"], "aea_analysis/1")
+        self.assertEqual(result["local_time"], "2026-12-17T16:00:00+01:00")
+        self.assertEqual(result["timezone"], "Europe/Copenhagen")
         self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode()), 48 * 1024)
         self.assertEqual(result["measured"]["battery_soc"]["quality"], "fresh_report")
         self.assertEqual(result["ev"]["state"], "off")
@@ -103,9 +108,39 @@ class AdvisorInputTests(unittest.TestCase):
             self.assertTrue(result["quality"]["hsem_plan_coverage"]["complete"], offset)
             self.assertAlmostEqual(result["forecasts"]["house_kwh_24h"], 24, places=2)
             self.assertAlmostEqual(result["forecasts"]["pv_kwh_24h"], 4.8, places=2)
-            self.assertLessEqual(len(result["hsem_plan"]["slots"]), 100)
-            self.assertEqual(len(result["hsem_plan"]["slots"]), 96 if offset == timedelta(0) else 97)
+            self.assertNotIn("slots", result["hsem_plan"])
+            self.assertEqual(result["hsem_plan"]["energy_totals_kwh"]["house_kwh"], 24)
+            self.assertEqual(result["known_prices"]["from_hsem_plan"]["slot_count"],
+                             96 if offset == timedelta(0) else 97)
             self.assertIn("house_24h", {fact["id"] for fact in result["facts"]})
+
+    def test_compact_snapshot_keeps_operational_summary_and_quality_without_raw_rows(self):
+        data = diagnostic()
+        result = build_analysis_input(data, lambda _: None, now=NOW,
+                                      timezone_name="Europe/Copenhagen")
+        encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+        # A compact model input retains HSEM totals, extrema, the best EV window,
+        # and coverage while omitting both 96-row source arrays.
+        self.assertNotIn('"slots"', encoded.decode())
+        self.assertLess(len(encoded), 16_000)
+        self.assertTrue(result["known_prices"]["from_hsem_plan"]["coverage"]["complete"])
+        self.assertIsNotNone(result["known_prices"]["from_hsem_plan"]["cheapest_period"])
+        self.assertIsNotNone(result["known_prices"]["from_hsem_plan"]["most_expensive_period"])
+        self.assertEqual(result["known_prices"]["from_hsem_plan"]["cheapest_period"]["average_price_dkk_kwh"], 0.8)
+        self.assertEqual(result["known_prices"]["from_hsem_plan"]["most_expensive_period"]["average_price_dkk_kwh"], 2.0)
+        self.assertEqual(result["ev_advice"]["quality"], "illustrative_price_window")
+        self.assertTrue(result["quality"]["hsem_plan_coverage"]["complete"])
+        self.assertEqual(len(result["hsem_plan"]["discharge_windows"]), 1)
+        self.assertIn("discharge_window_1", {fact["id"] for fact in result["facts"]})
+
+    def test_gap_remains_explicit_after_compaction(self):
+        data = diagnostic()
+        del data["planner_output"]["slots"][40]
+        result = build_analysis_input(data, lambda _: None, now=NOW,
+                                      timezone_name="Europe/Copenhagen")
+        self.assertFalse(result["hsem_plan"]["coverage"]["complete"])
+        self.assertIsNone(result["hsem_plan"]["energy_totals_kwh"]["grid_import_kwh"])
+        self.assertNotIn("grid_import_24h", {fact["id"] for fact in result["facts"]})
 
     def test_partial_hsem_period_never_emits_full_day_energy_totals(self):
         data = diagnostic()
@@ -225,9 +260,9 @@ class AdvisorInputTests(unittest.TestCase):
                          "response_invalid_narrative_text")
         self.assertEqual(safe_response_error(ValueError("OpenAI response is incomplete")),
                          "response_incomplete")
-        unsafe = ValueError("raw model output and sk-test-secret must never persist")
+        unsafe = ValueError("raw model output and unit-test-secret must never persist")
         self.assertEqual(safe_response_error(unsafe), "response_invalid_unclassified")
-        self.assertNotIn("sk-test-secret", safe_response_error(unsafe))
+        self.assertNotIn("unit-test-secret", safe_response_error(unsafe))
 
     def test_retry_policy_is_bounded_and_specific(self):
         self.assertTrue(response_retryable("response_ungrounded_ev_advice"))
@@ -395,7 +430,7 @@ class FakeSession:
 class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_responses_api_request_is_schema_constrained_and_not_stored(self):
         session = FakeSession()
-        result = await request_analysis(session, "secret-test-value", "gpt-6-luna", {"facts": [{"id":"charge"}]},
+        result = await request_analysis(session, "fixture-key", "gpt-6-luna", {"facts": [{"id":"charge"}]},
                                         max_output_tokens=450, max_attempts=1,
                                         instructions="blind test instructions")
         self.assertEqual(result["response_id"], "resp-test")
@@ -409,7 +444,7 @@ class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["model"], "gpt-6-luna")
         self.assertEqual(body["max_output_tokens"], 450)
         self.assertEqual(body["instructions"], "blind test instructions")
-        self.assertEqual(session.calls[0][1]["headers"]["Authorization"], "Bearer secret-test-value")
+        self.assertEqual(session.calls[0][1]["headers"]["Authorization"], "Bearer fixture-key")
 
 if __name__ == "__main__":
     unittest.main()

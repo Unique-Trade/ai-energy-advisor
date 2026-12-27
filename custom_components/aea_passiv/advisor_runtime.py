@@ -27,7 +27,7 @@ from .advisor import (
 from .budget import BudgetError, UsageLedger
 from .solar_history import SolarHistory
 from .collector import utc_now
-from .dynamics import snapshot, changes, enrich, expires, same_day_success, tomorrow_ready, validate_timeless
+from .dynamics import snapshot, changes, expires, same_day_success, validate_timeless
 from .const import DOMAIN, EXPORT, HSEM, WORK_MODE
 from .openai_client import OpenAIRequestError, request_analysis
 
@@ -35,13 +35,14 @@ LOG = logging.getLogger(__name__)
 SIGNAL_UPDATE = f"{DOMAIN}_advice_updated"
 STORAGE_KEY = f"{DOMAIN}.advisor"
 COMPARISON_KEY_STORE = f"{DOMAIN}.comparison_model_key"
-MAX_MONTHLY_BUDGET_USD = 5.0
+MAX_MONTHLY_BUDGET_USD = 9.0
+BRIEFING_HOURS = (6, 10, 14, 18, 22)
+SCHEDULED_REASONS = tuple(f"slot_{hour:02d}" for hour in BRIEFING_HOURS)
 COMPARISON_BUDGET_USD = 1.0
 COMPARISON_OUTPUT_TOKENS = 450
 COMPARISON_MODELS = ("gpt-6-luna", "gpt-6.2-sol")
 COMPARISON_INSTRUCTIONS = INSTRUCTIONS + "\nDette er en blind modeltest. Svar kort: headline højst én sætning, narrative højst tre korte sætninger, højst to punkter i hver liste. Hvis provenance er synthetic_test_only, gør tydeligt opmærksom på, at det er et syntetisk eksempel og ikke aktuelle husdata. Brug kun de medsendte fact-id'er."
 EV_STATUS = "binary_sensor.ev_hsem_charging_status"
-TOMORROW_PRICES = "binary_sensor.stromligning_tomorrow_available_vat"
 
 
 def _load_comparison_scenarios():
@@ -87,7 +88,9 @@ class AdvisorRuntime:
             self.comparison_scenarios = []
         saved = await self.store.async_load() or {}
         self.ledger = UsageLedger(saved.get("ledger"))
-        self.scheduled_success = {k:v for k,v in (saved.get("scheduled_success") or {}).items() if k in ("morning","afternoon","material_hsem_change") and isinstance(v,str)} if isinstance(saved.get("scheduled_success"),dict) else {}
+        self.scheduled_success = {k: v for k, v in (saved.get("scheduled_success") or {}).items()
+                                  if k in SCHEDULED_REASONS and isinstance(v, str)} \
+            if isinstance(saved.get("scheduled_success"), dict) else {}
         self.auto_last_at = saved.get("auto_last_at")
         last = saved.get("last_success")
         self.last_success = last if isinstance(last, dict) else None
@@ -110,10 +113,10 @@ class AdvisorRuntime:
             self.last_error = "Analyse afbrudt af genstart. Budgetreservation bevares."
 
         self.unsubscribers.extend([
-            async_track_time_change(self.hass, self._morning, hour=7, minute=0, second=0),
-            async_track_time_change(self.hass, self._afternoon, hour=list(range(13,22)), minute=[0,15,30,45], second=0),
-            async_track_state_change_event(
-                self.hass, [WORK_MODE, TOMORROW_PRICES], self._state_changed),
+            *[async_track_time_change(self.hass, self._scheduled_briefing,
+                                      hour=hour, minute=0, second=0)
+              for hour in BRIEFING_HOURS],
+            async_track_state_change_event(self.hass, [WORK_MODE], self._state_changed),
         ])
         self.hass.services.async_register(DOMAIN, "generate_analysis", self.async_manual_generate)
         self.hass.services.async_register(DOMAIN, "run_model_comparison", self.async_run_model_comparison)
@@ -156,59 +159,40 @@ class AdvisorRuntime:
         }
 
     @callback
-    def _morning(self, now):
-        self.hass.async_create_task(self.async_generate("morning"))
-
-    @callback
-    def _afternoon(self, now):
-        self.hass.async_create_task(self._run_or_wait_for_prices())
+    def _scheduled_briefing(self, now):
+        reason = f"slot_{now.hour:02d}"
+        if self._auto_allowed(reason):
+            self.hass.async_create_task(self.async_generate(reason))
 
     def _auto_allowed(self, reason):
-        now=utc_now().astimezone(self.zone)
+        now = utc_now().astimezone(self.zone)
+        if reason not in SCHEDULED_REASONS:
+            return False
         if not self._options()["analysis_enabled"] or self.call_lock.locked():
             return False
-        if same_day_success(self.scheduled_success.get(reason),now):
+        if same_day_success(self.scheduled_success.get(reason), now):
             return False
         from .quality import aware
-        previous=aware(self.auto_last_at)
-        if previous is not None and now-previous < timedelta(minutes=30):
+        previous = aware(self.auto_last_at)
+        if previous is not None and now - previous < timedelta(minutes=30):
             return False
         try:
-            self.ledger.check_schedule(now)
+            self.ledger.check_schedule(now, max_daily=6, min_interval_hours=3)
         except BudgetError:
             return False
-        if reason == "afternoon":
-            return now.hour >= 13 and tomorrow_ready(self.hass.states.get(TOMORROW_PRICES),now)
-        if reason == "material_hsem_change":
-            # Keep the third successful-analysis slot available for publication.
-            if not same_day_success(self.scheduled_success.get("afternoon"),now):
-                return False
-            drift=self.hass.states.get("sensor.hsem_degraded_mode_sensor")
-            if drift is None or drift.state != "ok": return False
-            latest=snapshot(self.hass.states.get(WORK_MODE),now)
-            delta=changes((self.last_success or {}).get("plan_snapshot"),latest,now)
-            return bool(delta and delta["material"])
-        return reason == "morning"
-
-    async def _run_or_wait_for_prices(self):
-        if self._auto_allowed("afternoon"):
-            await self.async_generate("afternoon")
+        return True
 
     @callback
     def _state_changed(self, event):
-        entity_id = event.data.get("entity_id")
-        if entity_id == TOMORROW_PRICES:
-            if self._auto_allowed("afternoon"):
-                self._debounce("afternoon")
-        elif entity_id == WORK_MODE:
-            now=utc_now()
-            delta=changes((self.last_success or {}).get("plan_snapshot"),snapshot(self.hass.states.get(WORK_MODE),now),now)
-            changed=bool(delta and delta["material"])
-            if changed != self.plan_changed_since_analysis:
-                self.plan_changed_since_analysis=changed
-                self._notify()
-            if changed and self._auto_allowed("material_hsem_change"):
-                self._debounce("material_hsem_change")
+        if event.data.get("entity_id") != WORK_MODE:
+            return
+        now = utc_now()
+        delta = changes((self.last_success or {}).get("plan_snapshot"),
+                        snapshot(self.hass.states.get(WORK_MODE), now), now)
+        changed = bool(delta and delta["material"])
+        if changed != self.plan_changed_since_analysis:
+            self.plan_changed_since_analysis = changed
+            self._notify()
 
     @callback
     def _debounce(self, reason):
@@ -279,8 +263,8 @@ class AdvisorRuntime:
                                         timezone_name=self.hass.config.time_zone)
             if (live.get("quality", {}).get("overall") == "complete"
                     and live.get("hsem_plan", {}).get("charge_windows")
-                    and any("discharge" in str(item.get("recommendation", "")).lower()
-                            for item in live.get("hsem_plan", {}).get("slots", []))):
+                    and (live.get("hsem_plan", {}).get("energy_totals_kwh", {}).get(
+                        "battery_discharge_kwh") or 0) > 0):
                 live["scenario_id"] = "winter-live-ha"
                 live["provenance"] = "live_home_assistant_snapshot"
                 scenarios[0] = live
@@ -385,7 +369,8 @@ class AdvisorRuntime:
                 self._notify()
                 return
             try:
-                self.ledger.check_schedule(utc_now().astimezone(self.zone), manual=reason=="manual")
+                self.ledger.check_schedule(utc_now().astimezone(self.zone), manual=reason == "manual",
+                                            max_daily=6, min_interval_hours=3)
             except BudgetError as err:
                 self.status = err.code
                 self.last_error = self._budget_message(err.code, manual=reason=="manual")
@@ -408,7 +393,9 @@ class AdvisorRuntime:
                 from types import SimpleNamespace
                 raw_slots = diagnostic.get("planner_output",{}).get("slots",[]) if isinstance(diagnostic,dict) else []
                 current_plan = snapshot(SimpleNamespace(state="plan",last_reported=now,attributes={"hourly_recommendations":raw_slots}), now)
-                enrich(analysis_input,self.last_success,current_plan,now,MAX_INPUT_BYTES,MAX_FACTS,reason)
+                # Narrative briefings are rolling accounts, not reports about
+                # changes since the previous AI call. Keep the archived plan and
+                # comparison helpers available for AEA 1.3B, but omit prior prose.
                 history = await self.solar_history.get(now)
                 for k, day in history["days"].items():
                     comparison = day.get("comparison")
@@ -433,8 +420,8 @@ class AdvisorRuntime:
             try:
                 reservation, _ = self.ledger.reserve(
                     model, request_bytes, now.astimezone(self.zone), opts["monthly_budget_usd"],
-                    enforce_schedule=(reason != "comparison"), max_daily=3,
-                    min_interval_hours=4, attempts=1, max_output_tokens=MAX_OUTPUT_TOKENS, manual=reason=="manual")
+                    enforce_schedule=(reason != "comparison"), max_daily=6,
+                    min_interval_hours=3, attempts=1, max_output_tokens=MAX_OUTPUT_TOKENS, manual=reason=="manual")
             except BudgetError as err:
                 self.status = err.code
                 self.last_error = self._budget_message(err.code, manual=reason=="manual")
@@ -481,7 +468,7 @@ class AdvisorRuntime:
                         "result": result,
                         "plan_snapshot": current_plan,
                         "valid_until": expires(result, analysis_input["facts"], now),
-                        "advisor_version": "1.2",
+                        "advisor_version": "1.3.0",
                         "generated_at": utc_now().isoformat(),
                         "analysis_input_at": analysis_input["generated_at"],
                         "model": model,
@@ -493,8 +480,8 @@ class AdvisorRuntime:
                     self.ledger.mark_success(utc_now().astimezone(self.zone))
                     delta=changes(current_plan,snapshot(self.hass.states.get(WORK_MODE),utc_now()),utc_now())
                     self.plan_changed_since_analysis=bool(delta and delta["material"])
-                    if reason in ("morning","afternoon","material_hsem_change"):
-                        self.scheduled_success[reason]=utc_now().isoformat()
+                    if reason in SCHEDULED_REASONS:
+                        self.scheduled_success[reason] = utc_now().isoformat()
                     self.status = "fresh"
                     self.last_error = None
                     await self._save()
@@ -568,9 +555,9 @@ class AdvisorRuntime:
     def _budget_message(code, *, manual=False):
         return {
             "monthly_budget_exhausted": "Det lokale månedlige API-budget er nået.",
-            "daily_call_limit": "Dagens grænse på tre godkendte analyser er nået.",
+            "daily_call_limit": "Dagens grænse på seks godkendte analyser er nået.",
             "daily_attempt_limit": "Dagens sikkerhedsgrænse på otte analyseforsøg er nået.",
-            "minimum_interval": ("Der skal gå mindst 15 minutter mellem manuelle analyseforsøg." if manual else "Der skal gå mindst fire timer mellem automatiske analyseforsøg."),
+            "minimum_interval": ("Der skal gå mindst 15 minutter mellem manuelle analyseforsøg." if manual else "Der skal gå mindst tre timer mellem automatiske analyseforsøg."),
         }.get(code, "API-kaldet blev stoppet af budgetkontrollen.")
 
     def view(self):
