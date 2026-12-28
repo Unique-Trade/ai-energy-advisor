@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.2
+
+- Remove unsupported `uniqueItems` from the strict Responses JSON Schema while retaining duplicate fact-reference rejection in the local validator.
+- Store only redacted HTTP 400 diagnostics (safe code, field, and recognized schema keyword) so a rejected request can be diagnosed without persisting the API response text.
+- Preserve the explicit unknown-usage state and released budget reservation when the API rejects a request before returning usage.
+
 ## 1.3.1
 
 - Aligned strict JSON Schema and local validation with the briefing prompt, including matching field, text-length, fact-reference, and list-size limits.

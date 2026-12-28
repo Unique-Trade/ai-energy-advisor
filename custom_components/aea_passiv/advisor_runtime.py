@@ -503,7 +503,7 @@ class AdvisorRuntime:
                         "result": result,
                         "plan_snapshot": current_plan,
                         "valid_until": expires(result, analysis_input["facts"], now),
-                        "advisor_version": "1.3.1",
+                        "advisor_version": "1.3.2",
                         "generated_at": utc_now().isoformat(),
                         "analysis_input_at": analysis_input["generated_at"],
                         "model": model,
@@ -523,6 +523,10 @@ class AdvisorRuntime:
                     break
                 except OpenAIRequestError as err:
                     self.ledger.fail(reservation, uncertain=err.uncertain, error_code=err.code)
+                    if err.diagnostic:
+                        self.ledger.mark_attempt(
+                            reservation, "failed_usage_unknown",
+                            diagnostics=[err.diagnostic], error_code=err.code)
                     if attempt == 0 and transient_api_error(err.code):
                         attempt_code = err.code
                         first_error_code = err.code

@@ -10,7 +10,7 @@ from custom_components.aea_passiv.advisor import (
     schema_for_input, transient_api_error, usage_cost, validate_response,
 )
 from custom_components.aea_passiv.budget import BudgetError, UsageLedger
-from custom_components.aea_passiv.openai_client import request_analysis
+from custom_components.aea_passiv.openai_client import OpenAIRequestError, request_analysis
 
 UTC = timezone.utc
 NOW = datetime(2026, 12, 17, 15, 0, tzinfo=UTC)
@@ -304,6 +304,15 @@ class AdvisorInputTests(unittest.TestCase):
         self.assertEqual(schema["$defs"]["ev_claim"]["properties"]["text"]["maxLength"], 700)
         self.assertEqual(schema["properties"]["next_24h"]["maxItems"], 8)
         self.assertEqual(schema["properties"]["ev_advice"]["anyOf"][1]["type"], "null")
+        self.assertNotIn("uniqueItems", schema["$defs"]["narrative"]["properties"]["fact_ids"])
+
+    def test_duplicate_fact_ids_remain_rejected_by_local_validator(self):
+        response = {"status": "ok",
+                    "headline": {"text": "Batteriet følger planen", "fact_ids": ["charge", "charge"]},
+                    "narrative": {"text": "HSEM venter med opladningen.", "fact_ids": ["charge"]}}
+        with self.assertRaises(ValueError) as caught:
+            validate_response(response, {"charge"}, facts=[{"id": "charge", "value": "planned"}])
+        self.assertEqual(caught.exception.diagnostic()["reason"], "duplicate_fact_ids")
 
     def test_response_rejection_diagnostics_are_specific_but_redacted(self):
         self.assertEqual(safe_response_error(ValueError("ungrounded ev_advice")),
@@ -505,6 +514,21 @@ class FakeSession:
         return FakeResponse()
 
 
+class Fake400Response(FakeResponse):
+    status = 400
+
+    async def json(self, content_type=None):
+        return {"error": {"message": "Invalid schema: 'uniqueItems' is not permitted; fixture-key",
+                           "type": "invalid_request_error", "param": "text.format.schema",
+                           "code": "invalid_json_schema"}}
+
+
+class Fake400Session(FakeSession):
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return Fake400Response()
+
+
 class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_responses_api_request_is_schema_constrained_and_not_stored(self):
         session = FakeSession()
@@ -523,6 +547,17 @@ class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["max_output_tokens"], 450)
         self.assertEqual(body["instructions"], "blind test instructions")
         self.assertEqual(session.calls[0][1]["headers"]["Authorization"], "Bearer fixture-key")
+
+    async def test_http_400_keeps_only_safe_schema_diagnostic(self):
+        session = Fake400Session()
+        with self.assertRaises(OpenAIRequestError) as caught:
+            await request_analysis(session, "fixture-key", "gpt-6-luna", {"facts": [{"id": "charge"}]},
+                                   max_attempts=1)
+        self.assertEqual(caught.exception.code, "api_http_400")
+        self.assertEqual(caught.exception.diagnostic, {
+            "code": "invalid_json_schema", "field": "text.format.schema",
+            "reason": "unsupported_schema_keyword:uniqueItems"})
+        self.assertNotIn("fixture-key", json.dumps(caught.exception.diagnostic))
 
 if __name__ == "__main__":
     unittest.main()

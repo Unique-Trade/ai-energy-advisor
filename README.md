@@ -28,7 +28,7 @@ python -m unittest discover -s tests -v
 Build the reproducible HACS/release asset with:
 
 ```sh
-python tools/build_release.py --version 1.3.1
+python tools/build_release.py --version 1.3.2
 ```
 
 ## Data handling
