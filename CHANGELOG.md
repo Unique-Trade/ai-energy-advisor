@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0
+
+- Replaced schema-driven JSON output and fact-ID validation with a short, natural Danish plain-text briefing.
+- Send current measurements, solar and price context, and the complete HSEM plan for the next 24 hours to GPT-6.2 Sol.
+- Removed AI budget reservations, local budget enforcement, blind model comparison, and automatic retries.
+- Keep the latest successful briefing and timestamp visible when an API request fails.
+- Keep five daily update times and the existing dashboard entity layout; preserve the local archive and its historical data handling.
+
 ## 1.3.2
 
 - Remove unsupported `uniqueItems` from the strict Responses JSON Schema while retaining duplicate fact-reference rejection in the local validator.
@@ -70,3 +78,4 @@
 - Bounded sampling, queue, storage, and diagnostics.
 - SQLite-aware Home Assistant backup hooks.
 - Read-only local backup verification utility.
+

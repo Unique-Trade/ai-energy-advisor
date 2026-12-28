@@ -29,13 +29,7 @@ class AeaPassivConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class AeaPassivOptionsFlow(config_entries.OptionsFlowWithReload):
     async def async_step_init(self, user_input=None):
         if user_input is not None:
-            updated = {
-                "model": user_input["model"],
-                "monthly_budget_usd": float(user_input["monthly_budget_usd"]),
-                # Ordinary AI analyses stay disabled until a model has been
-                # chosen after the blind comparison.
-                "analysis_enabled": bool(user_input.get("analysis_enabled", False)),
-            }
+            updated = {}
             if user_input.get("clear_api_key"):
                 updated["api_key"] = ""
             elif user_input.get("api_key"):
@@ -44,21 +38,8 @@ class AeaPassivOptionsFlow(config_entries.OptionsFlowWithReload):
                 updated["api_key"] = self.config_entry.options["api_key"]
             return self.async_create_entry(title="", data=updated)
 
-        current = self.config_entry.options
         schema = vol.Schema({
             vol.Optional("api_key", default=""): selector({"text": {"type": "password"}}),
             vol.Optional("clear_api_key", default=False): selector({"boolean": {}}),
-            vol.Required("model", default=current.get("model", "gpt-6.2-sol")): selector({
-                "select": {"options": [
-                    {"label": "Luna (gpt-6-luna)", "value": "gpt-6-luna"},
-                    {"label": "Sol (gpt-6.2-sol)", "value": "gpt-6.2-sol"},
-                ], "mode": "dropdown"}
-            }),
-            vol.Required("monthly_budget_usd", default=current.get("monthly_budget_usd", 9.0)): selector({
-                "number": {"min": 0.1, "max": 9, "step": 0.1, "mode": "box"}
-            }),
-            vol.Required("analysis_enabled", default=current.get("analysis_enabled", False)): selector({
-                "boolean": {}
-            }),
         })
         return self.async_show_form(step_id="init", data_schema=schema)
