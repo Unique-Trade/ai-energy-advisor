@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 13346)
-Total output lines: 1040
-
 """Deterministic, read-only preparation and validation for AEA 1.0."""
 from __future__ import annotations
 
@@ -495,7 +492,100 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
 
     def add_fact(fact_id: str, kind: str, label: str, value: Any) -> None:
         if len(facts) < MAX_FACTS and value is not None:
-            facts.append({"id": fact_id, "kind": kind, "label": label, "value": valu…1346 tokens truncated…   continue
+            facts.append({"id": fact_id, "kind": kind, "label": label, "value": value})
+
+    explanation = planner_output.get("explanation")
+    if not isinstance(explanation, dict):
+        explanation = {}
+    summary = _bounded_text(explanation.get("summary"))
+    if summary:
+        add_fact("hsem_summary", "plan", "HSEM planforklaring", summary)
+
+    measurements = {}
+    for entity_id, key, label in (
+        ("sensor.batteries_state_of_capacity", "battery_soc", "Batteriets ladeniveau"),
+        ("sensor.hsem_house_load_power", "house_power", "Husets effekt"),
+        ("sensor.batteries_charge_discharge_power", "battery_power", "Batteriets effekt"),
+        ("sensor.power_meter_active_power", "grid_power", "Neteffekt"),
+        ("sensor.inverter_input_power", "slave_dc_power", "Slavens målte DC-effekt"),
+        ("sensor.inverter_input_power_2", "master_dc_power", "Masterens målte DC-effekt"),
+    ):
+        item = _entity_value(get_state(entity_id), now)
+        measurements[key] = item
+        if item["quality"] not in ("fresh_report", "fresh_unchanged_report"):
+            quality.append(f"{key}_{item['quality']}")
+        if item["value"] is not None and item["quality"] in ("fresh_report", "fresh_unchanged_report"):
+            unit = "%" if key == "battery_soc" else "W"
+            add_fact(key, "measured", label, f"{item['value']:g} {unit}")
+
+    degraded_state = get_state("sensor.hsem_degraded_mode_sensor")
+    applier_state = get_state("sensor.hsem_applier_status_sensor")
+    degraded = degraded_state.state if degraded_state is not None else None
+    applier = applier_state.state if applier_state is not None else None
+    if degraded != "ok":
+        quality.append("hsem_degraded_or_unknown")
+        add_fact("hsem_degraded", "system_status", "HSEM-driftstilstand", degraded or "ukendt")
+    if applier in ("failed", "unverified", "unknown", "unavailable") or applier is None:
+        quality.append("hsem_applier_problem_or_unknown")
+        add_fact("hsem_applier", "system_status", "HSEM-styringsverificering", applier or "ukendt")
+
+    ev_state = get_state("binary_sensor.ev_hsem_charging_status")
+    ev = {"state": None, "quality": "entity_missing"}
+    if ev_state is not None:
+        reported = aware(getattr(ev_state, "last_reported", None))
+        report_age = int((now - reported).total_seconds()) if reported is not None else None
+        ev_quality = ("source_unavailable" if ev_state.state == "unavailable" else
+                      "value_unknown" if ev_state.state == "unknown" else
+                      "report_time_unknown" if report_age is None else
+                      "stale_report" if report_age >= 300 else "fresh_report")
+        ev = {"state": ev_state.state if ev_state.state in ("on", "off") else None,
+              "quality": ev_quality,
+              "report_age_s": report_age,
+              "last_updated": _iso_or_none(ev_state.last_updated)}
+        if ev["state"] is None or ev_quality not in ("fresh_report",):
+            quality.append("ev_status_unavailable")
+        else:
+            add_fact("ev_status", "measured", "Bilopladning", "aktiv" if ev["state"] == "on" else "ikke aktiv")
+    else:
+        quality.append("ev_status_entity_missing")
+
+    solcast = _solcast_summary(get_state, now, horizon_end)
+    stromligning = _published_price_summary(get_state, now, horizon_end)
+    open_spot = _open_spot_summary(
+        get_state("sensor.open_spot_forecast_dk2_price_forecast_ml"), now, horizon_end)
+    if solcast.get("quality") == "forecast" and solcast.get("pv_kwh_24h") is not None:
+        add_fact("solcast_pv", "forecast", "Solcast solprognose næste døgn",
+                 f"{solcast['pv_kwh_24h']:.1f} kWh")
+    else:
+        quality.append("solcast_forecast_stale_or_missing")
+    if stromligning.get("quality") != "published":
+        quality.append("stromligning_prices_unavailable")
+        if stromligning.get("quality") == "partial":
+            quality.append("stromligning_24h_incomplete")
+    if open_spot.get("quality") == "available" and open_spot.get("lowest_price_slot"):
+        low = open_spot["lowest_price_slot"]
+        add_fact("open_spot_low", "forecast", "Laveste Open Spot-prisprognose",
+                 {"start": low["start"], "price_dkk_kwh": low["price_dkk_kwh"]})
+    elif open_spot.get("quality") not in ("entity_missing",):
+        quality.append("open_spot_forecast_not_current")
+
+    data_quality = planner_output.get("data_quality")
+    if not isinstance(data_quality, dict):
+        data_quality = {}
+        quality.append("hsem_quality_missing")
+    plan_warnings = planner_output.get("warnings", [])
+    plan_warnings = [_bounded_text(item, 220) for item in plan_warnings[:8] if isinstance(item, str)] if isinstance(plan_warnings, list) else []
+    missing = planner_output.get("missing_inputs", [])
+    missing = [_bounded_text(item, 100) for item in missing[:24] if isinstance(item, str)] if isinstance(missing, list) else []
+    missing_tomorrow_prices = data_quality.get("tomorrow_price_missing_hours", [])
+    missing_tomorrow_prices = missing_tomorrow_prices if isinstance(missing_tomorrow_prices, list) else []
+    if missing_tomorrow_prices:
+        quality.append("tomorrow_prices_incomplete")
+
+    charge_windows = []
+    for index, item in enumerate(planner_output.get("charge_windows", [])[:4] if isinstance(planner_output.get("charge_windows"), list) else []):
+        if not isinstance(item, dict):
+            continue
         start, end = aware(item.get("start")), aware(item.get("end"))
         if start and end and start > now and end <= horizon_end:
             window = {"start": start.isoformat(), "end": end.isoformat(),
