@@ -7,7 +7,7 @@ import unittest
 from custom_components.aea_passiv.advisor import (
     build_analysis_input, maximum_call_reserve, three_hour_ev_windows,
     response_retryable, retry_failure_summary, retry_instruction, retry_output_limit, safe_response_error,
-    transient_api_error, usage_cost, validate_response,
+    schema_for_input, transient_api_error, usage_cost, validate_response,
 )
 from custom_components.aea_passiv.budget import BudgetError, UsageLedger
 from custom_components.aea_passiv.openai_client import request_analysis
@@ -61,6 +61,19 @@ def diagnostic(now=NOW, *, publish_hours=24, include_prices=True):
 
 
 class AdvisorInputTests(unittest.TestCase):
+    def test_master_and_slave_dc_sensors_are_labeled_from_ha_entity_metadata(self):
+        states = {
+            "sensor.inverter_input_power": state("slave_dc", "431", attributes={"unit_of_measurement": "W"}),
+            "sensor.inverter_input_power_2": state("master_dc", "1147", attributes={"unit_of_measurement": "W"}),
+        }
+        result = build_analysis_input(diagnostic(), states.get, now=NOW,
+                                      timezone_name="Europe/Copenhagen")
+        self.assertEqual(result["measured"]["slave_dc_power"]["value"], 431)
+        self.assertEqual(result["measured"]["master_dc_power"]["value"], 1147)
+        facts = {row["id"]: row["value"] for row in result["facts"]}
+        self.assertEqual(facts["slave_dc_power"], "431 W")
+        self.assertEqual(facts["master_dc_power"], "1147 W")
+
     def test_builds_fresh_bounded_input_and_known_ev_window(self):
         states = {
             "sensor.batteries_state_of_capacity": state("soc", "63"),
@@ -248,10 +261,49 @@ class AdvisorInputTests(unittest.TestCase):
                     "next_24h": [{"text": "Batteriet oplades i nat.", "fact_ids": ["charge"]}],
                     "ev_advice": {"text": "Ingen sikker ladeperiode endnu.", "fact_ids": ["charge"]},
                     "attention": [], "uncertainty": []}
-        self.assertIs(validate_response(response, {"charge"}), response)
+        normalized = validate_response(response, {"charge"}, facts=[{"id": "charge", "value": "planned"}])
+        self.assertEqual(normalized["narrative"], response["narrative"])
         response["next_24h"][0]["fact_ids"] = ["invented"]
-        with self.assertRaisesRegex(ValueError, "ungrounded"):
-            validate_response(response, {"charge"})
+        diagnostics = []
+        normalized = validate_response(response, {"charge"}, diagnostics,
+                                       facts=[{"id": "charge", "value": "planned"}])
+        self.assertEqual(normalized["next_24h"], [])
+        self.assertEqual(diagnostics[0]["field"], "next_24h[0]")
+        self.assertEqual(diagnostics[0]["reason"], "unknown_fact_id")
+
+    def test_invalid_ev_is_dropped_without_rejecting_grounded_core(self):
+        response = {"status": "partial",
+                    "headline": {"text": "Batteriet følger planen", "fact_ids": ["charge"]},
+                    "narrative": {"text": "HSEM gemmer energi til den senere periode.", "fact_ids": ["charge"]},
+                    "next_24h": [], "ev_advice": {"text": "Lad kl. 19:45", "fact_ids": ["charge"]},
+                    "attention": [], "uncertainty": []}
+        diagnostics = []
+        result = validate_response(response, {"charge"}, diagnostics,
+                                   facts=[{"id": "charge", "value": {"start": "2026-12-17T22:00:00+01:00"}}])
+        self.assertIsNone(result["ev_advice"])
+        self.assertEqual(result["narrative"]["text"], response["narrative"]["text"])
+        self.assertEqual(diagnostics[0]["field"], "ev_advice")
+        self.assertEqual(diagnostics[0]["reason"], "time_not_in_cited_facts")
+
+    def test_core_diagnostic_reports_exact_field_reason_and_length(self):
+        response = {"status": "ok",
+                    "headline": {"text": "Kort", "fact_ids": ["charge"]},
+                    "narrative": {"text": "x" * 1801, "fact_ids": ["charge"]},
+                    "next_24h": [], "ev_advice": None, "attention": [], "uncertainty": []}
+        with self.assertRaises(ValueError) as caught:
+            validate_response(response, {"charge"}, facts=[{"id": "charge", "value": "ok"}])
+        diagnostic = caught.exception.diagnostic()
+        self.assertEqual(diagnostic["field"], "narrative")
+        self.assertEqual(diagnostic["reason"], "text_too_long")
+        self.assertEqual(diagnostic["actual_length"], 1801)
+        self.assertEqual(diagnostic["limit"], 1800)
+
+    def test_schema_and_validator_share_limits_and_nullable_ev(self):
+        schema = schema_for_input({"facts": [{"id": "charge"}]})
+        self.assertEqual(schema["$defs"]["narrative"]["properties"]["text"]["maxLength"], 1800)
+        self.assertEqual(schema["$defs"]["ev_claim"]["properties"]["text"]["maxLength"], 700)
+        self.assertEqual(schema["properties"]["next_24h"]["maxItems"], 8)
+        self.assertEqual(schema["properties"]["ev_advice"]["anyOf"][1]["type"], "null")
 
     def test_response_rejection_diagnostics_are_specific_but_redacted(self):
         self.assertEqual(safe_response_error(ValueError("ungrounded ev_advice")),
@@ -370,6 +422,32 @@ class BudgetTests(unittest.TestCase):
         self.assertAlmostEqual(snapshot["spent_usd"],
                                usage_cost("gpt-6.2-sol", {"input_tokens": 100, "output_tokens": 40})[0]
                                + usage_cost("gpt-6.2-sol", {"input_tokens": 120, "output_tokens": 60})[0])
+        self.assertEqual(snapshot["api_attempts_month"], 2)
+        self.assertTrue(all(row["usage_known"] for row in snapshot["recent_api_attempts"]))
+
+    def test_attempt_diagnostics_keep_rejected_usage_and_unknown_transport_separate(self):
+        ledger = UsageLedger()
+        reservation, _ = ledger.reserve("gpt-6.2-sol", 1000, NOW, 5, manual=True)
+        ledger.begin_attempt(reservation, NOW)
+        ledger.settle(reservation, "gpt-6.2-sol", {
+            "input_tokens": 100, "output_tokens": 80,
+            "output_tokens_details": {"reasoning_tokens": 25},
+        }, NOW + timedelta(seconds=1))
+        ledger.mark_attempt(reservation, "rejected", diagnostics=[{
+            "code": "response_invalid_narrative_text", "field": "narrative",
+            "reason": "text_too_long", "actual_length": 1810, "limit": 1800,
+        }])
+        transport, _ = ledger.reserve("gpt-6.2-sol", 1000, NOW + timedelta(minutes=15), 5,
+                                      enforce_schedule=False, record_analysis=False)
+        ledger.begin_attempt(transport, NOW + timedelta(minutes=15))
+        ledger.fail(transport, uncertain=True, error_code="api_transport_error")
+        snapshot = UsageLedger(ledger.as_dict()).snapshot(NOW + timedelta(minutes=16), 5)
+        attempts = snapshot["recent_api_attempts"]
+        self.assertEqual(attempts[-2]["status"], "rejected")
+        self.assertEqual(attempts[-2]["reasoning_tokens"], 25)
+        self.assertEqual(attempts[-2]["diagnostics"][0]["actual_length"], 1810)
+        self.assertEqual(attempts[-1]["status"], "failed_usage_unknown")
+        self.assertIsNone(attempts[-1]["cost_usd"])
 
     def test_comparison_reserve_uses_single_bounded_attempt(self):
         ledger = UsageLedger()
@@ -438,7 +516,7 @@ class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
         body = session.calls[0][1]["json"]
         self.assertFalse(body["store"])
         self.assertTrue(body["text"]["format"]["strict"])
-        refs=body["text"]["format"]["schema"]["$defs"]["claim"]["properties"]["fact_ids"]
+        refs=body["text"]["format"]["schema"]["$defs"]["narrative"]["properties"]["fact_ids"]
         self.assertEqual(refs["items"]["enum"],["charge"])
         self.assertEqual((refs["minItems"],refs["maxItems"]),(1,6))
         self.assertEqual(body["model"], "gpt-6-luna")

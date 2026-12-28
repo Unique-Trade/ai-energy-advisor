@@ -2,7 +2,7 @@ from datetime import datetime,timedelta,timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 import unittest
-from custom_components.aea_passiv.dynamics import snapshot,changes,enrich,expires,tomorrow_ready,validate_timeless,same_day_success
+from custom_components.aea_passiv.dynamics import snapshot,changes,enrich,expires,tomorrow_ready,same_day_success
 from custom_components.aea_passiv.advisor import MAX_INPUT_BYTES,MAX_FACTS,validate_response
 UTC=timezone.utc; NOW=datetime(2026,12,21,12,tzinfo=UTC); ZONE=ZoneInfo('Europe/Copenhagen')
 def state(rows,at=NOW):
@@ -36,12 +36,19 @@ class DynamicTests(unittest.TestCase):
         self.assertEqual(a['previous_analysis']['prior_narrative_context_only'],'tidligere tekst');self.assertEqual(a['facts'][-1]['id'],'plan_change');self.assertTrue(a['facts'][-1]['value']['material'])
         previous['generated_at']=(NOW-timedelta(days=3)).isoformat();a={'facts':[]}
         enrich(a,previous,old,NOW,MAX_INPUT_BYTES,MAX_FACTS,'manual');self.assertNotIn('previous_analysis',a)
-    def test_expires_and_timed_claim_rejected(self):
-        a=response();validate_timeless(validate_response(a,{'charge_window_1'}))
+    def test_expires_and_fact_grounded_times(self):
         start=NOW+timedelta(minutes=30)
+        facts=[{'id':'charge_window_1','value':{'start':start.isoformat()}}]
+        a=response();validate_response(a,{'charge_window_1'},facts=facts)
         self.assertEqual(expires(a,[{'id':'charge_window_1','value':{'start':start.isoformat()}}],NOW),start.isoformat())
-        a['ev_advice']={'text':'Lad kl. 12:30','fact_ids':['charge_window_1']}
-        with self.assertRaisesRegex(ValueError,'invalid ev_advice text'):validate_timeless(a)
+        a['ev_advice']={'text':'Lad kl. 13:30','fact_ids':['charge_window_1']}
+        validated=validate_response(a,{'charge_window_1'},facts=facts)
+        self.assertEqual(validated['ev_advice']['text'],'Lad kl. 13:30')
+        a['ev_advice']={'text':'Lad kl. 16:00','fact_ids':['charge_window_1']}
+        diagnostics=[]
+        validated=validate_response(a,{'charge_window_1'},diagnostics,facts=facts)
+        self.assertIsNone(validated['ev_advice'])
+        self.assertEqual(diagnostics[0]['reason'],'time_not_in_cited_facts')
     def test_price_publication_exact_date_and_dst(self):
         from custom_components.aea_passiv.quality import expected_prices
         for now in [NOW.astimezone(ZONE),datetime(2026,3,28,13,tzinfo=ZONE),datetime(2026,10,24,13,tzinfo=ZONE)]:

@@ -99,7 +99,7 @@ class SafetyTests(unittest.TestCase):
             UsageLedger({"spent_by_month":{"2026-12":4.9999}}).reserve("gpt-6.2-sol",2000,NOW,5,manual=True)
     def test_schema_and_validation(self):
         schema=schema_for_input({"facts":[{"id":"a"},{"id":"b"}]})
-        self.assertEqual(schema["$defs"]["claim"]["properties"]["fact_ids"]["items"]["enum"],["a","b"])
+        self.assertEqual(schema["$defs"]["headline"]["properties"]["fact_ids"]["items"]["enum"],["a","b"])
         claim={"text":"Godkendt","fact_ids":["a"]}
         result={"status":"ok","headline":claim,"narrative":claim.copy(),"ev_advice":claim,"next_24h":[],"attention":[],"uncertainty":[]}
         validate_response(result,{"a","b"})

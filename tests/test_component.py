@@ -13,7 +13,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from custom_components.aea_passiv import archive
-from custom_components.aea_passiv.collector import Collector, MAX_PENDING, material_change
+from custom_components.aea_passiv.collector import Collector, MAX_PENDING, material_change, normalize_json
 from custom_components.aea_passiv.const import APPLIER, DOMAIN, HEARTBEAT, SITE
 from custom_components.aea_passiv.quality import Measurements, expected_prices, price_state, reading
 from custom_components.aea_passiv.store import Store
@@ -79,10 +79,36 @@ class DbCase(unittest.TestCase):
         from math import nan
 
         record = {"source": "forecast", "values": [{"price": nan}]}
-        self.assertEqual(Collector.source_problem(record), "source_non_finite_value")
-        self.assertEqual(Collector.source_problem({"source": "forecast", "values": [object()]}),
-                         "source_non_json_value")
+        problem = Collector.source_problem(record)
+        self.assertEqual(problem["reason"], "non_finite")
+        self.assertEqual(problem["field"], "$.values[0].price")
+        problem = Collector.source_problem({"source": "forecast", "values": [object()]})
+        self.assertEqual(problem["reason"], "unsupported_type")
+        self.assertEqual(problem["field"], "$.values[0]")
         self.assertEqual(Collector.source_problem({"source": "forecast", "values": [1]}), None)
+
+    def test_collector_normalizes_safe_ha_values_without_exposing_values(self):
+        from decimal import Decimal
+        captured = datetime(2026, 12, 16, 9, 15, tzinfo=UTC)
+        clean, issue = normalize_json({"start": captured, "price": Decimal("0.1234"), "values": (1, 2)})
+        self.assertIsNone(issue)
+        self.assertEqual(clean, {"start": captured.isoformat(), "price": "0.1234", "values": [1, 2]})
+        clean, issue = normalize_json({"secret_like": object()})
+        self.assertIsNone(clean)
+        self.assertEqual(issue[0], "$.secret_like")
+        self.assertEqual(issue[1], "unsupported_type")
+        self.assertNotIn("object at", str(issue))
+
+    def test_collector_log_has_source_field_and_cause_but_no_value(self):
+        c = Collector(self.store, asyncio.to_thread, lambda _: None, None, ZONE.key, lambda: T)
+        with self.assertLogs("custom_components.aea_passiv.collector", level="WARNING") as captured:
+            c.issue("source_non_json_value", source="sensor.forecast", field="$.values[0].start",
+                    detail="reason=unsupported_type;type=object")
+        line = captured.output[0]
+        self.assertIn("source=sensor.forecast", line)
+        self.assertIn("field=$.values[0].start", line)
+        self.assertIn("reason=unsupported_type", line)
+        self.assertNotIn("secret_payload", line)
 
     def test_returning_source_version_as_of(self):
         src = {"source": "synthetic", "topic": "published_buy_today",
@@ -407,6 +433,12 @@ class AdapterCase(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(advisor.last_success,old)
                 self.assertTrue(advisor.view()["previous_analysis"])
                 self.assertEqual(advisor.view()["budget"]["successful_analyses_today"],1)
+                rejected = [item for item in advisor.view()["budget"]["recent_api_attempts"]
+                            if item.get("status") == "rejected"]
+                self.assertEqual(len(rejected), 2)
+                self.assertTrue(all(item["usage_known"] and item["input_tokens"] == 100
+                                    for item in rejected))
+                self.assertEqual(advisor.last_validation_diagnostics[-1]["field"], "narrative")
                 clock[0]+=timedelta(minutes=14)
                 await advisor.async_generate("manual")
                 self.assertEqual(advisor.status,"minimum_interval")

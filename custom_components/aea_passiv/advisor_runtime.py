@@ -19,7 +19,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 
 from .advisor import (
-    INSTRUCTIONS, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, MAX_FACTS, MODELS, schema_for_input,
+    INSTRUCTIONS, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, MAX_FACTS, MODELS, ResponseValidationError, schema_for_input,
     build_analysis_input, response_retryable, retry_instruction,
     retry_failure_summary, retry_output_limit, safe_response_error,
     transient_api_error, validate_response,
@@ -27,7 +27,7 @@ from .advisor import (
 from .budget import BudgetError, UsageLedger
 from .solar_history import SolarHistory
 from .collector import utc_now
-from .dynamics import snapshot, changes, expires, same_day_success, validate_timeless
+from .dynamics import snapshot, changes, expires, same_day_success
 from .const import DOMAIN, EXPORT, HSEM, WORK_MODE
 from .openai_client import OpenAIRequestError, request_analysis
 
@@ -67,6 +67,7 @@ class AdvisorRuntime:
         self.last_success = None
         self.status = "starting"
         self.last_error = None
+        self.last_validation_diagnostics = []
         self.comparison = None
         self.comparison_model_key = None
         self.comparison_revealed = False
@@ -97,6 +98,8 @@ class AdvisorRuntime:
         if "successful_calls" not in (saved.get("ledger") or {}):
             self.ledger.migrate_success_history(self.last_success)
         self.last_error = saved.get("last_error") if isinstance(saved.get("last_error"), str) else None
+        saved_diagnostics = saved.get("last_validation_diagnostics")
+        self.last_validation_diagnostics = saved_diagnostics[-12:] if isinstance(saved_diagnostics, list) else []
         comparison = saved.get("comparison")
         self.comparison = comparison if isinstance(comparison, dict) else None
         private = await self.comparison_key_store.async_load() or {}
@@ -291,13 +294,15 @@ class AdvisorRuntime:
                     break
                 await self._save()
                 started = time.monotonic()
+                self.ledger.begin_attempt(reservation, utc_now())
+                await self._save()
                 try:
                     response = await request_analysis(
                         self.http, opts["api_key"], model, scenario,
                         max_output_tokens=COMPARISON_OUTPUT_TOKENS, max_attempts=1,
                         instructions=COMPARISON_INSTRUCTIONS)
                 except OpenAIRequestError as err:
-                    self.ledger.fail(reservation, uncertain=err.uncertain)
+                    self.ledger.fail(reservation, uncertain=err.uncertain, error_code=err.code)
                     self.comparison["status"] = "stopped_on_api_error"
                     self.comparison["last_error"] = err.code
                     await self._save()
@@ -308,15 +313,32 @@ class AdvisorRuntime:
                     usage_record = self.ledger.settle(reservation, model, usage, utc_now())
                     valid_ids = {item["id"] for item in scenario.get("facts", [])}
                     if response.get("response_error"):
-                        raise ValueError("invalid_structured_response")
-                    result = validate_response(response.get("result"), valid_ids)
+                        raise ResponseValidationError("$", str(response["response_error"]),
+                                                      code=str(response["response_error"]))
+                    validation_diagnostics = []
+                    result = validate_response(response.get("result"), valid_ids,
+                                               validation_diagnostics, facts=scenario.get("facts", []),
+                                               timezone_name="Europe/Copenhagen")
+                    self.ledger.mark_attempt(reservation,
+                        "accepted_with_optional_drops" if validation_diagnostics else "accepted",
+                        diagnostics=validation_diagnostics)
+                    self.last_validation_diagnostics.extend(
+                        {"attempt": self.comparison["completed_calls"] + 1, **item}
+                        for item in validation_diagnostics)
                     row[label] = {"result": result,
                                   "token_usage": {key: value for key, value in usage_record.items()
                                                   if key not in ("model", "month", "at", "test")},
                                   "cost_usd": usage_record["cost"], "latency_ms": elapsed_ms}
                 except Exception as err:
                     if reservation in self.ledger.reservations:
-                        self.ledger.fail(reservation, uncertain=True)
+                        self.ledger.fail(reservation, uncertain=True,
+                                         error_code=safe_response_error(err))
+                    diagnostic = (err.diagnostic() if hasattr(err, "diagnostic") else
+                                  {"code": safe_response_error(err), "field": "$",
+                                   "reason": "response_validation_failed"})
+                    diagnostic = {"attempt": self.comparison["completed_calls"] + 1, **diagnostic}
+                    self.last_validation_diagnostics.append(diagnostic)
+                    self.ledger.mark_attempt(reservation, "rejected", diagnostics=[diagnostic])
                     row[label] = {"error": "response_rejected", "latency_ms": elapsed_ms,
                                   "token_usage": usage if isinstance(usage, dict) else {}}
                     self.comparison["last_error"] = "Et svar kunne ikke valideres; øvrige testkald fortsætter."
@@ -379,6 +401,7 @@ class AdvisorRuntime:
                 return
             self.status = "running"
             self.last_error = None
+            self.last_validation_diagnostics = []
             if reason != "manual":
                 self.auto_last_at=utc_now().isoformat()
                 await self._save()
@@ -453,6 +476,8 @@ class AdvisorRuntime:
                         break
                     await self._save()
                 try:
+                    self.ledger.begin_attempt(reservation, utc_now())
+                    await self._save()
                     response = await request_analysis(
                         self.http, api_key, model, analysis_input,
                         max_output_tokens=attempt_tokens, max_attempts=1,
@@ -461,14 +486,24 @@ class AdvisorRuntime:
                         reservation, model, response.get("usage", {}), utc_now())
                     await self._save()
                     if response.get("response_error"):
-                        raise ValueError(response["response_error"])
+                        raise ResponseValidationError("$", str(response["response_error"]),
+                                                      code=str(response["response_error"]))
                     valid_ids = {item["id"] for item in analysis_input["facts"]}
-                    result = validate_timeless(validate_response(response.get("result"), valid_ids))
+                    validation_diagnostics = []
+                    result = validate_response(response.get("result"), valid_ids,
+                                               validation_diagnostics, facts=analysis_input["facts"],
+                                               timezone_name=analysis_input.get("timezone", self.zone.key))
+                    self.last_validation_diagnostics.extend(
+                        {"attempt": attempt + 1, **item} for item in validation_diagnostics)
+                    self.ledger.mark_attempt(
+                        reservation,
+                        "accepted_with_optional_drops" if validation_diagnostics else "accepted",
+                        diagnostics=validation_diagnostics)
                     self.last_success = {
                         "result": result,
                         "plan_snapshot": current_plan,
                         "valid_until": expires(result, analysis_input["facts"], now),
-                        "advisor_version": "1.3.0",
+                        "advisor_version": "1.3.1",
                         "generated_at": utc_now().isoformat(),
                         "analysis_input_at": analysis_input["generated_at"],
                         "model": model,
@@ -487,7 +522,7 @@ class AdvisorRuntime:
                     await self._save()
                     break
                 except OpenAIRequestError as err:
-                    self.ledger.fail(reservation, uncertain=err.uncertain)
+                    self.ledger.fail(reservation, uncertain=err.uncertain, error_code=err.code)
                     if attempt == 0 and transient_api_error(err.code):
                         attempt_code = err.code
                         first_error_code = err.code
@@ -502,8 +537,14 @@ class AdvisorRuntime:
                     # Usage is settled before validation; transport uncertainty is
                     # reserved conservatively if no usage could be recorded.
                     if reservation in self.ledger.reservations:
-                        self.ledger.fail(reservation, uncertain=True)
+                        self.ledger.fail(reservation, uncertain=True,
+                                         error_code=safe_response_error(err))
                     code = safe_response_error(err)
+                    diagnostic = (err.diagnostic() if hasattr(err, "diagnostic") else
+                                  {"code": code, "field": "$",
+                                   "reason": "response_validation_failed"})
+                    self.last_validation_diagnostics.append({"attempt": attempt + 1, **diagnostic})
+                    self.ledger.mark_attempt(reservation, "rejected", diagnostics=[diagnostic])
                     if attempt == 0 and response_retryable(code):
                         attempt_code = code
                         first_error_code = code
@@ -525,7 +566,8 @@ class AdvisorRuntime:
                                      "last_error": self.last_error,
                                      "status": self.status,
                                      "comparison": self.comparison,
-                                     "scheduled_success": self.scheduled_success, "auto_last_at":self.auto_last_at})
+                                     "scheduled_success": self.scheduled_success, "auto_last_at":self.auto_last_at,
+                                     "last_validation_diagnostics": self.last_validation_diagnostics})
 
     def _notify(self):
         from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -579,6 +621,7 @@ class AdvisorRuntime:
         return {"status": self.status, "freshness": freshness,
                 "previous_analysis": bool(result and (self.status not in {"fresh","ready"} or freshness != "fresh" or self.plan_changed_since_analysis)), "plan_changed_since_analysis":self.plan_changed_since_analysis, "last_error": self.last_error,
                 "last_success": result, "age_hours": round(age_hours, 1) if age_hours is not None else None,
+                "last_validation_diagnostics": self.last_validation_diagnostics,
                 "budget": summary,
                 "comparison": self.comparison,
                 "comparison_model_key": self.comparison_model_key if self.comparison_revealed else None,

@@ -23,6 +23,29 @@ class UsageLedger:
         self.reservations = {str(k): dict(v) for k, v in state.get("reservations", {}).items()
                              if isinstance(v, dict)}
         self.usage = [dict(x) for x in state.get("usage", []) if isinstance(x, dict)][-200:]
+        self.attempts = [dict(x) for x in state.get("attempts", [])
+                         if isinstance(x, dict) and isinstance(x.get("attempt_id"), str)][-200:]
+        known_attempt_ids = {row["attempt_id"] for row in self.attempts}
+        for index, row in enumerate(self.usage):
+            attempt_id = row.get("attempt_id")
+            if isinstance(attempt_id, str) and attempt_id in known_attempt_ids:
+                continue
+            # 1.3.0 settled usage before local validation but did not expose the
+            # outcome. Preserve its real token and cost data without guessing it.
+            legacy_id = f"legacy-usage-{index}-{row.get('at', 'unknown')}"
+            if legacy_id in known_attempt_ids:
+                continue
+            self.attempts.append({
+                "attempt_id": legacy_id, "at": row.get("at"), "model": row.get("model"),
+                "test": bool(row.get("test")), "status": "usage_recorded_outcome_unknown",
+                "usage_known": True, "input_tokens": row.get("input_tokens"),
+                "output_tokens": row.get("output_tokens"),
+                "reasoning_tokens": row.get("reasoning_tokens", 0),
+                "total_tokens": row.get("total_tokens"), "cost_usd": row.get("cost"),
+                "reserved_usd": None, "diagnostics": [],
+            })
+            known_attempt_ids.add(legacy_id)
+        self.attempts = self.attempts[-200:]
         calls = [str(x) for x in state.get("calls", []) if isinstance(x, str)]
         self.test_calls = [str(x) for x in state.get("test_calls", [])
                            if isinstance(x, str)]
@@ -133,6 +156,51 @@ class UsageLedger:
         self.successful_calls.append(now.isoformat())
         self.successful_calls = self.successful_calls[-120:]
 
+    def begin_attempt(self, reservation_id: str, now: datetime) -> None:
+        """Record an outbound API attempt before starting network I/O."""
+        reservation = self.reservations.get(reservation_id)
+        if reservation is None:
+            raise BudgetError("reservation_missing")
+        if any(row.get("attempt_id") == reservation_id for row in self.attempts):
+            return
+        self.attempts.append({
+            "attempt_id": reservation_id, "at": now.isoformat(),
+            "model": reservation.get("model"), "test": bool(reservation.get("test")),
+            "status": "in_flight", "usage_known": False,
+            "input_tokens": None, "output_tokens": None,
+            "reasoning_tokens": None, "total_tokens": None,
+            "cost_usd": None, "reserved_usd": reservation.get("amount"),
+            "diagnostics": [],
+        })
+        self.attempts = self.attempts[-200:]
+
+    def mark_attempt(self, attempt_id: str, status: str, *, diagnostics: list | None = None,
+                     error_code: str | None = None) -> None:
+        row = next((item for item in reversed(self.attempts)
+                    if item.get("attempt_id") == attempt_id), None)
+        if row is None:
+            return
+        row["status"] = status[:64]
+        if error_code:
+            row["error_code"] = str(error_code)[:100]
+        if diagnostics is not None:
+            safe = []
+            for item in diagnostics[:12]:
+                if not isinstance(item, dict):
+                    continue
+                diagnostic = {}
+                for key in ("code", "field", "reason"):
+                    value = item.get(key)
+                    if isinstance(value, str):
+                        diagnostic[key] = value[:120]
+                for key in ("actual_length", "limit", "actual_count", "attempt"):
+                    value = item.get(key)
+                    if type(value) is int and value >= 0:
+                        diagnostic[key] = value
+                if diagnostic:
+                    safe.append(diagnostic)
+            row["diagnostics"] = safe
+
     def settle(self, reservation_id: str, model: str, usage: dict, now: datetime) -> dict:
         reservation = self.reservations.get(reservation_id)
         if reservation is None:
@@ -141,18 +209,47 @@ class UsageLedger:
         month = reservation.get("month")
         if not isinstance(month, str):
             raise BudgetError("reservation_invalid")
+        attempt = next((row for row in reversed(self.attempts)
+                        if row.get("attempt_id") == reservation_id), None)
+        if attempt is None:
+            # Compatibility for direct ledger users and older tests that settle
+            # a reservation without explicitly calling begin_attempt().
+            attempt = {
+                "attempt_id": reservation_id, "at": reservation.get("at"),
+                "model": model, "test": bool(reservation.get("test")),
+                "status": "in_flight", "usage_known": False,
+                "input_tokens": None, "output_tokens": None,
+                "reasoning_tokens": None, "total_tokens": None,
+                "cost_usd": None, "reserved_usd": reservation.get("amount"),
+                "diagnostics": [],
+            }
+            self.attempts.append(attempt)
         self.reservations.pop(reservation_id, None)
         test = bool(reservation.get("test"))
         self.spent[month] = round(self.spent.get(month, 0.0) + cost, 8)
         record = {**counts, "model": model, "cost": cost, "month": month,
-                  "at": now.isoformat(), "test": test}
+                  "at": now.isoformat(), "test": test, "attempt_id": reservation_id}
         self.usage.append(record)
         self.usage = self.usage[-200:]
+        attempt.update({
+            "finished_at": now.isoformat(), "status": "response_received_pending_validation",
+            "usage_known": True, "input_tokens": counts["input_tokens"],
+            "output_tokens": counts["output_tokens"],
+            "reasoning_tokens": counts["reasoning_tokens"],
+            "total_tokens": counts["total_tokens"], "cost_usd": cost,
+        })
         # Retain only 13 months of ordinary totals.
         self.spent = dict(sorted(self.spent.items())[-13:])
         return record
 
-    def fail(self, reservation_id: str, *, uncertain: bool) -> None:
+    def fail(self, reservation_id: str, *, uncertain: bool, error_code: str | None = None) -> None:
+        attempt = next((row for row in reversed(self.attempts)
+                        if row.get("attempt_id") == reservation_id), None)
+        if attempt is not None:
+            attempt["status"] = "failed_usage_unknown"
+            attempt["usage_known"] = False
+            if error_code:
+                attempt["error_code"] = str(error_code)[:100]
         if not uncertain:
             self.reservations.pop(reservation_id, None)
         else:
@@ -172,6 +269,9 @@ class UsageLedger:
         call_times = self.test_calls if test else self.calls
         today = [self._parse(item) for item in call_times]
         today = [item for item in today if item is not None and item.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d")]
+        period_attempts = [row for row in self.attempts
+                           if row.get("test") is test and isinstance(row.get("at"), str)
+                           and row.get("at", "")[:7] == month]
         return {"month": month, "spent_usd": round(spent, 6),
                 "reserved_usd": round(reserved, 6),
                 "remaining_usd": round(max(0.0, cap - spent - reserved), 6),
@@ -182,10 +282,14 @@ class UsageLedger:
                 "reasoning_tokens_month": sum(
                     int(item.get("reasoning_tokens", 0)) for item in self.usage
                     if item.get("month") == month and (test is False or bool(item.get("test")))),
+                "api_attempts_month": len(period_attempts),
+                "recent_api_attempts": [dict(row) for row in self.attempts
+                                         if row.get("test") is test][-8:],
                 "uncertain_reservations": sum(bool(item.get("uncertain")) for item in self.reservations.values()
                                                if item.get("month") == month and bool(item.get("test")) == test)}
 
     def as_dict(self) -> dict:
         return {"spent_by_month": self.spent, "reservations": self.reservations,
                 "calls": self.calls[-120:], "test_calls": self.test_calls[-120:],
-                "usage": self.usage[-200:], "successful_calls": self.successful_calls[-120:]}
+                "usage": self.usage[-200:], "attempts": self.attempts[-200:],
+                "successful_calls": self.successful_calls[-120:]}

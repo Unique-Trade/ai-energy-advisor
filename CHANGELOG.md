@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.1
+
+- Aligned strict JSON Schema and local validation with the briefing prompt, including matching field, text-length, fact-reference, and list-size limits.
+- Preserve a valid headline and core narrative when an optional EV or follow-up claim is malformed; omit the invalid optional field and retain a redacted diagnostic with field, reason, and text length where available.
+- Permit concrete local clock times only when they match a time in the facts cited by that claim.
+- Add collector diagnostics with source, field path, safe cause, and value type; normalize known JSON-safe HA values and reject unsupported values without logging their contents.
+- Persist and expose a bounded per-attempt ledger for all outbound API calls, including retries, rejected outputs, token counts, reasoning tokens, cost, and explicitly unknown usage after transport/API failures.
+- Keep `archive.py` and its existing archive format and historical data handling unchanged.
+
 ## 1.3.0
 
 - Replaced the change-since-last-analysis report with a natural Danish rolling Energibriefing about recent operation and the next 24 hours.

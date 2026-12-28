@@ -12,8 +12,8 @@ The passive archive works without an API key. To enable advice, enter a dedicate
 
 - Passive, bounded local SQLite archive of HSEM plan versions, selected states, source provenance, and application observations.
 - Optional Danish Energibriefing through the OpenAI Responses API, grounded in measured states, published prices, forecasts, and HSEM's planned operation.
-- Five scheduled briefings at 06:00, 10:00, 14:00, 18:00, and 22:00 local time, plus manual refresh. The latest valid briefing and timestamp remain available if a later call fails. The local monthly budget is capped at USD 9. Ordinary AI analysis remains disabled until configured in the integration options.
-- One-time blind comparison button: three scenarios sent to Luna (`gpt-6-luna`) and Sol (`gpt-6.2-sol`), six calls maximum. Actual token use, reasoning tokens, estimated list cost, latency, and errors appear in a Home Assistant sensor. The comparison has a $1 cap within the same monthly budget and does not retry or resume after interruption.
+- Five scheduled briefings at 06:00, 10:00, 14:00, 18:00, and 22:00 local time, plus manual refresh. The latest valid briefing and timestamp remain available if a later call fails. An invalid optional EV or follow-up section no longer removes a valid core briefing; clock times must match cited facts. The local monthly budget is capped at USD 9. Ordinary AI analysis can be disabled in the integration options.
+- One-time blind comparison button: three scenarios sent to Luna (`gpt-6-luna`) and Sol (`gpt-6.2-sol`), six calls maximum. Actual token use, reasoning tokens, estimated list cost, latency, and errors appear in a Home Assistant sensor. Every outbound attempt, including rejected responses and retries, is recorded; responses without usage data are marked unknown rather than shown as zero. The comparison has a $1 cap within the same monthly budget and does not retry or resume after interruption.
 
 The comparison is manually started after the key is configured. Model A/B identities are stored separately and can be revealed with `aea_passiv.reveal_model_comparison` after review. Keep **Enable ordinary AI analyses after model selection** off until the model has been chosen. One fresh HSEM snapshot may replace the synthetic winter scenario when its input is complete; all fixture scenarios are labelled synthetic.
 
@@ -28,7 +28,7 @@ python -m unittest discover -s tests -v
 Build the reproducible HACS/release asset with:
 
 ```sh
-python tools/build_release.py --version 1.3.0
+python tools/build_release.py --version 1.3.1
 ```
 
 ## Data handling

@@ -1,7 +1,6 @@
 """Private, read-only decision support; no service calls or external I/O."""
 from datetime import timedelta, timezone
 import json
-import re
 from .quality import aware, number, expected_prices
 UTC=timezone.utc
 
@@ -70,8 +69,9 @@ def expires(result, facts, now):
     Generic text gets a maximum of 4h; intervals themselves remain local UI data."""
     deadlines=[now+timedelta(hours=4)]
     values={f['id']:f.get('value') for f in facts}
-    claims=[result[k] for k in ('headline','narrative','ev_advice')]
-    claims += [c for k in ('next_24h','attention','uncertainty') for c in result[k]]
+    claims=[result[k] for k in ('headline','narrative','ev_advice') if isinstance(result.get(k),dict)]
+    claims += [c for k in ('next_24h','attention','uncertainty')
+               for c in result.get(k,[]) if isinstance(c,dict)]
     for claim in claims:
         for ref in claim['fact_ids']:
             v=values.get(ref)
@@ -98,12 +98,3 @@ def tomorrow_ready(state, now):
         if a is None or b is None or b-a!=timedelta(minutes=15) or number(row.get('price')) is None or a in actual: return False
         actual.add(a.astimezone(UTC))
     return expected <= actual
-
-def validate_timeless(result):
-    """Clock-specific advice belongs to the local UI, not AI prose."""
-    for k in ('headline','narrative','ev_advice','next_24h','attention','uncertainty'):
-        items=result[k] if isinstance(result[k],list) else [result[k]]
-        for claim in items:
-            if re.search(r"\b(?:kl\.?\s*\d{1,2}|(?:[01]?\d|2[0-3])[:.][0-5]\d)\b",claim['text'],re.I):
-                raise ValueError(f"invalid {k} text")
-    return result

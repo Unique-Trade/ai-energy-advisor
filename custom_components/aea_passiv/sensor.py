@@ -58,14 +58,17 @@ class AeaAdviceSensor(SensorEntity):
         attrs = {"status": view["status"], "freshness": view["freshness"],
                  "last_error": view["last_error"], "age_hours": view["age_hours"],
                  "budget": view["budget"], "previous_analysis": view["previous_analysis"],"plan_changed_since_analysis":view["plan_changed_since_analysis"]}
+        attrs["validation_diagnostics"] = view.get("last_validation_diagnostics", [])
+        attrs["recent_api_attempts"] = view["budget"].get("recent_api_attempts", [])
         if success:
             result = success["result"]
+            ev_advice = result.get("ev_advice")
             attrs.update({
                 "narrative": result["narrative"]["text"],
                 "narrative_fact_ids": result["narrative"]["fact_ids"],
                 "next_24h": result["next_24h"],
-                "ev_advice": result["ev_advice"]["text"],
-                "ev_fact_ids": result["ev_advice"]["fact_ids"],
+                "ev_advice": ev_advice["text"] if isinstance(ev_advice, dict) else None,
+                "ev_fact_ids": ev_advice["fact_ids"] if isinstance(ev_advice, dict) else [],
                 "attention": result["attention"],
                 "uncertainty": result["uncertainty"],
                 "analysis_status": result["status"],

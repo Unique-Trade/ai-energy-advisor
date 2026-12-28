@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import re
 from copy import deepcopy
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -19,29 +20,38 @@ MODELS = {
     "gpt-6.2-sol": {"input": 2.00, "cached_input": 0.10, "output": 10.00},
 }
 
+def _claim_schema(max_length: int) -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "minLength": 1, "maxLength": max_length},
+            "fact_ids": {"type": "array", "minItems": 1, "maxItems": 6,
+                         "uniqueItems": True, "items": {"type": "string"}},
+        },
+        "required": ["text", "fact_ids"],
+        "additionalProperties": False,
+    }
+
+
 OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
         "status": {"type": "string", "enum": ["ok", "partial", "insufficient_data"]},
-        "headline": {"$ref": "#/$defs/claim"},
-        "narrative": {"$ref": "#/$defs/claim"},
-        "next_24h": {"type": "array", "items": {"$ref": "#/$defs/claim"}},
-        "ev_advice": {"$ref": "#/$defs/claim"},
-        "attention": {"type": "array", "items": {"$ref": "#/$defs/claim"}},
-        "uncertainty": {"type": "array", "items": {"$ref": "#/$defs/claim"}},
+        "headline": {"$ref": "#/$defs/headline"},
+        "narrative": {"$ref": "#/$defs/narrative"},
+        "next_24h": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/short_claim"}},
+        "ev_advice": {"anyOf": [{"$ref": "#/$defs/ev_claim"}, {"type": "null"}]},
+        "attention": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/short_claim"}},
+        "uncertainty": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/uncertainty_claim"}},
     },
     "required": ["status", "headline", "narrative", "next_24h", "ev_advice", "attention", "uncertainty"],
     "additionalProperties": False,
     "$defs": {
-        "claim": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "fact_ids": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["text", "fact_ids"],
-            "additionalProperties": False,
-        }
+        "headline": _claim_schema(180),
+        "narrative": _claim_schema(1800),
+        "short_claim": _claim_schema(500),
+        "uncertainty_claim": _claim_schema(300),
+        "ev_claim": _claim_schema(700),
     },
 }
 
@@ -52,9 +62,8 @@ def schema_for_input(analysis_input):
     if not ids:
         raise ValueError("analysis_input_no_facts")
     schema = deepcopy(OUTPUT_SCHEMA)
-    schema["$defs"]["claim"]["properties"]["fact_ids"] = {
-        "type":"array", "minItems":1, "maxItems":6,
-        "items":{"type":"string", "enum":ids}}
+    for definition in schema["$defs"].values():
+        definition["properties"]["fact_ids"]["items"] = {"type": "string", "enum": ids}
     return schema
 
 
@@ -87,13 +96,17 @@ konklusionen. Vær tydelig om driftsproblemer, hvis de påvirker briefingen.
 Hvis data mangler, sig hvad der derfor ikke kan vurderes; gør aldrig en
 manglende værdi til nul.
 
-Hold teksten kort nok til at læse på dashboardet, men giv en sammenhængende
-fortælling frem for en punktvis opremsning. Hvis input markerer
-synthetic_test_only, gør tydeligt opmærksom på, at det er et syntetisk
-eksempel. Headline, narrative, EV-råd og hver anden påstand skal have 1–6
-gyldige fact_ids fra facts[].id. Vælg de mest relevante referencer. Historiske
-solmålinger er DC, og målegrænsen kan afvige fra Solcast. Returnér kun data
-efter det angivne JSON Schema."""
+Hold teksten kort nok til at læse på dashboardet, men giv én sammenhængende
+fortælling frem for en punktvis oplistning. Headline og narrative er briefingen;
+de øvrige felter er korte tillæg og må gerne være tomme. Sæt ev_advice til null,
+hvis ingen komplet, faktuelt understøttet ladeperiode findes. Et dårligt EV-råd
+må ikke ændre eller erstatte den gyldige kernebriefing. Hvis input markerer
+synthetic_test_only, gør tydeligt opmærksom på, at det er et syntetisk eksempel.
+Headline, narrative og hver påstand, der medtages i et tillægsfelt, skal have
+1–6 unikke, gyldige fact_ids fra facts[].id. Klokkeslæt må kun nævnes, når et
+citeret faktum indeholder det samme lokale tidspunkt. Historiske solmålinger er
+DC, og målegrænsen kan afvige fra Solcast. Returnér kun JSON efter det angivne
+skema."""
 
 
 def _entity_value(state: Any, at: datetime, max_age: int = 180) -> dict[str, Any]:
@@ -494,8 +507,8 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
         ("sensor.hsem_house_load_power", "house_power", "Husets effekt"),
         ("sensor.batteries_charge_discharge_power", "battery_power", "Batteriets effekt"),
         ("sensor.power_meter_active_power", "grid_power", "Neteffekt"),
-        ("sensor.inverter_input_power", "master_dc_power", "Masterens målte DC-effekt"),
-        ("sensor.inverter_input_power_2", "slave_dc_power", "Slavens målte DC-effekt"),
+        ("sensor.inverter_input_power", "slave_dc_power", "Slavens målte DC-effekt"),
+        ("sensor.inverter_input_power_2", "master_dc_power", "Masterens målte DC-effekt"),
     ):
         item = _entity_value(get_state(entity_id), now)
         measurements[key] = item
@@ -714,37 +727,177 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
     return analysis
 
 
-def validate_response(result: Any, valid_fact_ids: set[str]) -> dict:
-    """Reject malformed output, ungrounded claims and unsafe display payloads."""
+class ResponseValidationError(ValueError):
+    """A response failure with a safe, structured diagnostic (never model text)."""
+
+    def __init__(self, field: str, reason: str, *, actual_length: int | None = None,
+                 limit: int | None = None, actual_count: int | None = None,
+                 code: str | None = None):
+        self.field = field
+        self.reason = reason
+        self.actual_length = actual_length
+        self.limit = limit
+        self.actual_count = actual_count
+        base_field = field.split("[", 1)[0]
+        if code is None:
+            code = (f"response_ungrounded_{base_field}" if reason.startswith("fact_")
+                    or reason in {"unknown_fact_id", "time_not_in_cited_facts"}
+                    else f"response_invalid_{base_field}_text" if base_field in {
+                        "headline", "narrative", "ev_advice", "next_24h", "attention", "uncertainty"}
+                    else "response_schema_keys_mismatch" if field == "$" else "response_invalid_status")
+        self.code = code
+        super().__init__(f"ungrounded {field}" if code.startswith("response_ungrounded_")
+                         else "invalid analysis status" if field == "status"
+                         else f"invalid {base_field} text" if base_field in {
+                             "headline", "narrative", "ev_advice", "next_24h", "attention", "uncertainty"}
+                         else "response keys do not match schema")
+
+    def diagnostic(self) -> dict:
+        result = {"code": self.code, "field": self.field, "reason": self.reason}
+        if self.actual_length is not None:
+            result["actual_length"] = self.actual_length
+        if self.limit is not None:
+            result["limit"] = self.limit
+        if self.actual_count is not None:
+            result["actual_count"] = self.actual_count
+        return result
+
+
+_CLOCK_RE = re.compile(
+    r"\bkl(?:okken)?\.?\s*(?P<kl_h>\d{1,2})(?::(?P<kl_m>[0-5]\d))?\b"
+    r"|(?<!\d)(?P<time_h>[01]?\d|2[0-3]):(?P<time_m>[0-5]\d)\b", re.IGNORECASE)
+
+
+def _clock_minutes(text: str) -> set[int]:
+    times = set()
+    for match in _CLOCK_RE.finditer(text):
+        hour = match.group("kl_h") or match.group("time_h")
+        minute = match.group("kl_m") or match.group("time_m") or "00"
+        hour, minute = int(hour), int(minute)
+        if 0 <= hour <= 23:
+            times.add(hour * 60 + minute)
+    return times
+
+
+def _fact_clock_minutes(value: Any, zone: ZoneInfo) -> set[int]:
+    found = set()
+    if isinstance(value, datetime):
+        if value.utcoffset() is not None:
+            local = value.astimezone(zone)
+            found.add(local.hour * 60 + local.minute)
+    elif isinstance(value, str):
+        parsed = aware(value)
+        if parsed is not None:
+            local = parsed.astimezone(zone)
+            found.add(local.hour * 60 + local.minute)
+        found.update(_clock_minutes(value))
+    elif isinstance(value, dict):
+        for item in value.values():
+            found.update(_fact_clock_minutes(item, zone))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.update(_fact_clock_minutes(item, zone))
+    return found
+
+
+def _validate_claim(value: Any, limit: int, field: str, valid_fact_ids: set[str],
+                    fact_values: dict[str, Any], zone: ZoneInfo) -> dict:
+    base_field = field.split("[", 1)[0]
+    if not isinstance(value, dict) or set(value) != {"text", "fact_ids"}:
+        raise ResponseValidationError(field, "expected_claim_object",
+                                      code=f"response_invalid_{base_field}_structure")
+    text = value["text"]
+    if not isinstance(text, str):
+        raise ResponseValidationError(field, "text_not_string", limit=limit)
+    if not text.strip():
+        raise ResponseValidationError(field, "text_empty", actual_length=len(text), limit=limit)
+    if len(text) > limit:
+        raise ResponseValidationError(field, "text_too_long", actual_length=len(text), limit=limit)
+    refs = value["fact_ids"]
+    if not isinstance(refs, list):
+        raise ResponseValidationError(field, "fact_ids_not_array", code=f"response_ungrounded_{base_field}")
+    if not refs:
+        raise ResponseValidationError(field, "fact_ids_empty", code=f"response_ungrounded_{base_field}")
+    if len(refs) > 6:
+        raise ResponseValidationError(field, "too_many_fact_ids", actual_count=len(refs), limit=6,
+                                      code=f"response_ungrounded_{base_field}")
+    if all(isinstance(ref, str) for ref in refs) and len(set(refs)) != len(refs):
+        raise ResponseValidationError(field, "duplicate_fact_ids", actual_count=len(refs), limit=6,
+                                      code=f"response_ungrounded_{base_field}")
+    if any(not isinstance(ref, str) for ref in refs):
+        raise ResponseValidationError(field, "fact_id_not_string", code=f"response_ungrounded_{base_field}")
+    if any(ref not in valid_fact_ids for ref in refs):
+        raise ResponseValidationError(field, "unknown_fact_id", actual_count=len(refs),
+                                      code=f"response_ungrounded_{base_field}")
+    mentioned_times = _clock_minutes(text)
+    supported_times = set()
+    for ref in refs:
+        supported_times.update(_fact_clock_minutes(fact_values.get(ref), zone))
+    if not mentioned_times.issubset(supported_times):
+        raise ResponseValidationError(field, "time_not_in_cited_facts",
+                                      actual_count=len(mentioned_times - supported_times),
+                                      code=f"response_ungrounded_{base_field}")
+    return {"text": text.strip(), "fact_ids": list(refs)}
+
+
+def validate_response(result: Any, valid_fact_ids: set[str], diagnostics: list | None = None,
+                      *, facts: list | None = None, timezone_name: str = "Europe/Copenhagen") -> dict:
+    """Keep the grounded core; drop an invalid optional section with a redacted diagnostic."""
+    diagnostics = diagnostics if diagnostics is not None else []
     if not isinstance(result, dict):
-        raise ValueError("response must be an object")
+        raise ResponseValidationError("$", "response_not_object", code="response_not_object")
     allowed = {"status", "headline", "narrative", "next_24h", "ev_advice", "attention", "uncertainty"}
-    if set(result) != allowed:
-        raise ValueError("response keys do not match schema")
-    if result["status"] not in {"ok", "partial", "insufficient_data"}:
-        raise ValueError("invalid analysis status")
-    limits = {"headline": 180, "narrative": 1800, "ev_advice": 700}
+    if set(result) - allowed:
+        raise ResponseValidationError("$", "unexpected_keys", actual_count=len(set(result) - allowed),
+                                      code="response_schema_keys_mismatch")
+    for key in ("status", "headline", "narrative"):
+        if key not in result:
+            raise ResponseValidationError(key, "required_core_field_missing",
+                                          code=f"response_invalid_{key}_structure")
+    if not isinstance(result["status"], str) or result["status"] not in {"ok", "partial", "insufficient_data"}:
+        raise ResponseValidationError("status", "invalid_enum_value", code="response_invalid_status")
+    zone = ZoneInfo(timezone_name)
+    fact_values = {item["id"]: item.get("value") for item in facts or []
+                   if isinstance(item, dict) and isinstance(item.get("id"), str)}
+    normalized = deepcopy(result)
+    for key, limit in (("headline", 180), ("narrative", 1800)):
+        normalized[key] = _validate_claim(result[key], limit, key, valid_fact_ids, fact_values, zone)
 
-    def claim(value, limit, field):
-        if not isinstance(value, dict) or set(value) != {"text", "fact_ids"}:
-            raise ValueError(f"invalid {field}")
-        text = value["text"]
-        refs = value["fact_ids"]
-        if not isinstance(text, str) or not text.strip() or len(text) > limit:
-            raise ValueError(f"invalid {field} text")
-        if not isinstance(refs, list) or not refs or len(refs) > 6 or any(
-                not isinstance(ref, str) or ref not in valid_fact_ids for ref in refs):
-            raise ValueError(f"ungrounded {field}")
+    optional_fields = {"next_24h": [], "ev_advice": None, "attention": [], "uncertainty": []}
+    for key, default in optional_fields.items():
+        if key not in result:
+            diagnostics.append({"code": "response_optional_field_dropped", "field": key,
+                                "reason": "optional_field_missing"})
+            normalized[key] = default
+    if result.get("ev_advice") is not None:
+        try:
+            normalized["ev_advice"] = _validate_claim(
+                result["ev_advice"], 700, "ev_advice", valid_fact_ids, fact_values, zone)
+        except ResponseValidationError as err:
+            diagnostics.append({**err.diagnostic(), "code": "response_optional_field_dropped"})
+            normalized["ev_advice"] = None
 
-    for key, limit in limits.items():
-        claim(result.get(key), limit, key)
-    for key in ("next_24h", "attention", "uncertainty"):
-        items = result.get(key)
-        if not isinstance(items, list) or len(items) > 8:
-            raise ValueError(f"invalid {key}")
-        for item in items:
-            claim(item, 500 if key != "uncertainty" else 300, key)
-    return result
+    for key, limit in (("next_24h", 500), ("attention", 500), ("uncertainty", 300)):
+        raw_items = result.get(key, [])
+        if not isinstance(raw_items, list):
+            diagnostics.append({"code": "response_optional_field_dropped", "field": key,
+                                "reason": "expected_array"})
+            normalized[key] = []
+            continue
+        if len(raw_items) > 8:
+            diagnostics.append({"code": "response_optional_field_dropped", "field": key,
+                                "reason": "too_many_items", "actual_count": len(raw_items), "limit": 8})
+        kept = []
+        for index, item in enumerate(raw_items[:8]):
+            field = f"{key}[{index}]"
+            try:
+                kept.append(_validate_claim(item, limit, field, valid_fact_ids, fact_values, zone))
+            except ResponseValidationError as err:
+                diagnostic = err.diagnostic()
+                diagnostic["code"] = "response_optional_item_dropped"
+                diagnostics.append(diagnostic)
+        normalized[key] = kept
+    return normalized
 
 
 def safe_response_error(error: Exception) -> str:
@@ -753,6 +906,8 @@ def safe_response_error(error: Exception) -> str:
     Never include model text, exception details, prompts, or credentials in
     persisted diagnostics. Unknown failures intentionally stay generic.
     """
+    if isinstance(error, ResponseValidationError):
+        return error.code
     if isinstance(error, json.JSONDecodeError):
         return "response_invalid_json"
     message = str(error)

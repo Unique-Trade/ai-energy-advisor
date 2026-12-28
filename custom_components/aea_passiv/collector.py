@@ -1,8 +1,12 @@
 """One bounded writer and passive observation logic, independent of HA imports."""
 import asyncio
 from collections import Counter, deque
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from enum import Enum
 import logging
+from math import isfinite
+import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -75,6 +79,49 @@ def utc_now():
     return datetime.now(timezone.utc)
 
 
+def normalize_json(value, path="$", depth=0):
+    """Convert common HA-native values and locate unsupported values without logging data."""
+    if depth > 24:
+        return None, (path, "maximum_depth", type(value).__name__)
+    if value is None or isinstance(value, (str, bool, int)):
+        return value, None
+    if isinstance(value, float):
+        return (value, None) if isfinite(value) else (None, (path, "non_finite", "float"))
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat(), None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None, (path, "non_finite", "Decimal")
+        return str(value), None
+    if isinstance(value, Enum):
+        return normalize_json(value.value, path, depth + 1)
+    if isinstance(value, dict):
+        clean = {}
+        for key, child in value.items():
+            if not isinstance(key, str):
+                return None, (f"{path}.<key>", "non_string_key", type(key).__name__)
+            safe_key = key if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", key) else "<key>"
+            clean_value, issue = normalize_json(child, f"{path}.{safe_key}", depth + 1)
+            if issue:
+                return None, issue
+            clean[key] = clean_value
+        return clean, None
+    if isinstance(value, (list, tuple)):
+        clean = []
+        for index, child in enumerate(value):
+            clean_value, issue = normalize_json(child, f"{path}[{index}]", depth + 1)
+            if issue:
+                return None, issue
+            clean.append(clean_value)
+        return clean, None
+    return None, (path, "unsupported_type", type(value).__name__)
+
+
+def _issue_path(issue):
+    return {"field": issue[0][:160],
+            "detail": f"reason={issue[1][:60]};type={issue[2][:60]}"}
+
+
 class Collector:
     def __init__(self, store: Store, execute, get_state, diagnostics, timezone_name, clock=utc_now):
         self.store = store
@@ -95,13 +142,16 @@ class Collector:
         self.last_source_state = {}
         self.last_log = {}
 
-    def issue(self, reason):
+    def issue(self, reason, *, source=None, field=None, detail=None):
         self.losses[reason] += 1
         now = self.clock()
-        prior = self.last_log.get(reason)
+        key = (reason, source, field)
+        prior = self.last_log.get(key)
         if prior is None or now - prior >= timedelta(minutes=15):
-            LOG.warning("AEA observation or write problem (%s; count=%d)", reason, self.losses[reason])
-            self.last_log[reason] = now
+            LOG.warning("AEA collector issue code=%s source=%s field=%s detail=%s count=%d",
+                        reason[:80], (source or "unspecified")[:100], (field or "unspecified")[:160],
+                        (detail or "unspecified")[:120], self.losses[reason])
+            self.last_log[key] = now
 
     def enqueue(self, kind, at, payload, *, priority=False):
         if not self.accepting:
@@ -148,6 +198,11 @@ class Collector:
         if refresh and previous is not None and previous[0] is state and previous[1] == boundary:
             return
         record = source_record(name, state, at, self.zone.key)
+        record, problem = normalize_json(record)
+        if problem:
+            code = "source_non_finite_value" if problem[1] == "non_finite" else "source_non_json_value"
+            self.issue(code, source=name, **_issue_path(problem))
+            return
         if self.enqueue("source", at, record):
             self.last_source_state[name] = (state, boundary)
 
@@ -236,20 +291,33 @@ class Collector:
             async with asyncio.timeout(12):
                 data = await self.diagnostics()
             if not isinstance(data, dict) or any(k not in data for k in NATIVE_FIELDS):
-                raise ValueError("diagnostic_invalid")
+                self.issue("diagnostic_invalid", source="hsem", field="export_diagnostics",
+                           detail="missing_required_field_or_non_object")
+                return None
             required = {key: data[key] for key in NATIVE_FIELDS}
             if not isinstance(required["planner_input"], dict) or not isinstance(required["planner_output"], dict):
-                raise ValueError("diagnostic_invalid")
+                self.issue("diagnostic_invalid", source="hsem", field="planner_input_or_output",
+                           detail="expected_object")
+                return None
             calculated = aware(required["planner_input"].get("now_iso"))
             captured = aware(required["dump_timestamp"])
             if calculated is None or captured is None or captured < calculated:
-                raise ValueError("diagnostic_time_invalid")
+                self.issue("diagnostic_invalid", source="hsem", field="dump_timestamp",
+                           detail="invalid_or_before_plan_time")
+                return None
             if "apply_result" in data:
                 required["apply_result"] = data["apply_result"]
+            required, issue = normalize_json(required)
+            if issue:
+                self.issue("diagnostic_non_json_value", source="hsem", **_issue_path(issue))
+                return None
             if len(canonical(required)) > MAX_DIAGNOSTIC:
-                raise ValueError("diagnostic_too_large")
+                self.issue("diagnostic_invalid", source="hsem", field="export_diagnostics",
+                           detail="over_2_mib_limit")
+                return None
         except Exception as error:
-            self.issue("diagnostic_" + type(error).__name__)
+            self.issue("diagnostic_capture_failed", source="hsem", field="export_diagnostics",
+                       detail=type(error).__name__)
             return None
         return ("plan", self.clock().isoformat(), {
             **payload, "diagnostic": required,
@@ -263,6 +331,16 @@ class Collector:
             pending.append(("collector_health", self.clock().isoformat(), {"counters": problems}))
         if not pending:
             return
+        normalized = []
+        for kind, at, payload in pending:
+            clean, issue = normalize_json(payload)
+            if issue:
+                self.issue("record_non_json_value", source=kind, **_issue_path(issue))
+                continue
+            normalized.append((kind, at, clean))
+        pending = normalized
+        if not pending:
+            return
         try:
             for attempt in range(2):
                 try:
@@ -273,8 +351,9 @@ class Collector:
                         raise
                     await asyncio.sleep(1)
         except (OSError, ValueError, TypeError, KeyError) as error:
-            self.issue("archive_" + type(error).__name__)
-            self.issue("archive_batch_not_written")
+            self.issue("archive_write_failed", source="sqlite_archive", field="record_batch",
+                       detail=type(error).__name__)
+            self.issue("archive_batch_not_written", source="sqlite_archive", field="record_batch")
             self.losses["archive_records_not_written"] += len(batch)
             self.last_source_state.clear()
         except sqlite3.Error:
@@ -311,7 +390,15 @@ class Collector:
                 elif kind == "source":
                     problem = self.source_problem(payload)
                     if problem is not None:
-                        self.issue(problem)
+                        code = {"non_finite": "source_non_finite_value",
+                                "unsupported_type": "source_non_json_value",
+                                "non_string_key": "source_non_json_value",
+                                "maximum_depth": "source_non_json_value",
+                                "over_size_limit": "source_over_size_limit"}.get(
+                                    problem["reason"], "source_invalid_value")
+                        self.issue(code, source=payload.get("source", "unknown"),
+                                   field=problem["field"],
+                                   detail=f"reason={problem['reason']};type={problem['value_type']}")
                     else:
                         batch.append((kind, at, payload))
                 else:
@@ -321,21 +408,24 @@ class Collector:
     @staticmethod
     def source_size(payload):
         try:
-            return len(canonical(payload))
+            clean, issue = normalize_json(payload)
+            return len(canonical(clean)) if not issue else MAX_SOURCE + 1
         except (ValueError, TypeError):
             return MAX_SOURCE + 1
 
     @staticmethod
     def source_problem(payload):
+        clean, issue = normalize_json(payload)
+        if issue:
+            return {"reason": issue[1], "field": issue[0], "value_type": issue[2]}
         try:
-            size = len(canonical(payload))
+            size = len(canonical(clean))
         except ValueError:
-            # canonical() sets allow_nan=False; this rejects NaN and infinities.
-            return "source_non_finite_value"
+            return {"reason": "non_finite", "field": "$", "value_type": "float"}
         except TypeError:
-            # Preserve strict JSON-only archive contents (e.g. reject datetime objects).
-            return "source_non_json_value"
-        return "source_over_size_limit" if size > MAX_SOURCE else None
+            return {"reason": "unsupported_type", "field": "$", "value_type": "unknown"}
+        return ({"reason": "over_size_limit", "field": "$", "value_type": "object"}
+                if size > MAX_SOURCE else None)
 
     def stop(self):
         # During an active backup, do not release its write gate to flush.
