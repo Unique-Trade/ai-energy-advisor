@@ -7,12 +7,12 @@ import json
 import logging
 from zoneinfo import ZoneInfo
 
-from homeassistant.core import SupportsResponse
+from homeassistant.core import SupportsResponse, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.storage import Store
 
-from .advisor import MODEL_ID, build_analysis_input
+from .advisor import MODEL_ID, build_analysis_input, build_fallback_analysis_input
 from .collector import utc_now
 from .const import DOMAIN, EXPORT, HSEM
 from .openai_client import OpenAIRequestError, request_analysis
@@ -54,7 +54,8 @@ def compact_briefing_input(analysis: dict, solar_history: dict | None = None) ->
         "solar_forecast": analysis.get("forecasts"),
         "published_prices": analysis.get("known_prices"),
         "hsem_plan_next_24h": plan,
-        "ev_price_examples": analysis.get("ev_advice"),
+        "heatmap_hourly_prices": analysis.get("heatmap_hourly_prices"),
+        "charge_price_examples": analysis.get("charge_price_examples"),
         "recent_solar_history": history,
     }
     return result
@@ -140,6 +141,7 @@ class AdvisorRuntime:
             "api_key": options.get("api_key") if "api_key" in options else self.entry.data.get("api_key"),
         }
 
+    @callback
     def _scheduled_briefing(self, now):
         reason = f"slot_{now.hour:02d}"
         if reason not in SCHEDULED_REASONS or self.call_lock.locked():
@@ -175,12 +177,21 @@ class AdvisorRuntime:
             await self._save()
             self._notify()
             try:
-                diagnostic = await self.hass.services.async_call(
-                    HSEM, EXPORT, {"write_file": False}, blocking=True, return_response=True)
                 now = utc_now()
-                analysis = build_analysis_input(
-                    diagnostic, self.hass.states.get, now=now,
-                    timezone_name=self.hass.config.time_zone)
+                try:
+                    diagnostic = await self.hass.services.async_call(
+                        HSEM, EXPORT, {"write_file": False}, blocking=True, return_response=True)
+                except Exception as err:
+                    diagnostic = None
+                    LOG.info("AEA HSEM plan unavailable (%s)", type(err).__name__)
+                try:
+                    analysis = build_analysis_input(
+                        diagnostic, self.hass.states.get, now=now,
+                        timezone_name=self.hass.config.time_zone)
+                except Exception as err:
+                    LOG.info("AEA using briefing snapshot without HSEM plan (%s)", type(err).__name__)
+                    analysis = build_fallback_analysis_input(
+                        self.hass.states.get, now=now, timezone_name=self.hass.config.time_zone)
                 history = await self.solar_history.get(now)
                 briefing_input = compact_briefing_input(analysis, history)
                 json.dumps(briefing_input, ensure_ascii=False)
@@ -219,7 +230,7 @@ class AdvisorRuntime:
                 "response_id": response.get("response_id"),
                 "usage": response.get("usage", {}),
                 "quality": analysis.get("quality", {}),
-                "advisor_version": "1.4.0",
+                "advisor_version": "1.4.1",
             }
             if reason in SCHEDULED_REASONS:
                 self.scheduled_attempts[reason] = utc_now().astimezone(self.zone).date().isoformat()

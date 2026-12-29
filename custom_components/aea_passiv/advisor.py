@@ -1,7 +1,7 @@
 """Prepare a compact, read-only energy snapshot for the AEA briefing."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta, timezone
 import json
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -18,11 +18,16 @@ INSTRUCTIONS = """Skriv en kort, præcis og naturlig Energibriefing på dansk so
 Fortæl i få sætninger, hvad solproduktionen gør, hvad elpriserne betyder, hvordan
 batteriet er planlagt til at oplade eller aflade, og hvornår bilopladning ser
 attraktiv ud. Brug konkrete tidspunkter og priser fra input, når de er gyldige.
+Brug `heatmap_hourly_prices` og `charge_price_examples` til alle konkrete
+timepriser og ladevinduer; priserne er de samme gennemsnit som dashboardets
+heatmap. Brug ikke HSEM's kvarterpriser til at udlede andre timepriser.
 Skeln mellem målte værdier, prognoser og HSEM's plan. Forklar HSEM's strategi
-kun ud fra den medsendte plan og forklaring. Hvis data er manglende, forældede
-eller usikre, så sig det kort og udelad tal, der ikke kan underbygges. Opfind
-ikke målinger, priser, tidspunkter eller ladebehov. Et bilvindue er et
-priseksempel, ikke en personlig ladeanbefaling, når bilens behov er ukendt.
+kun ud fra den medsendte plan og forklaring. Hvis HSEM-planen ikke er tilgængelig,
+skal du stadig give en kort briefing ud fra de øvrige data og nævne planens
+begrænsning kort. Hvis andre data mangler, er forældede eller usikre, så sig det
+kort og udelad tal, der ikke kan underbygges. Opfind ikke målinger, priser,
+tidspunkter eller ladebehov. Et bilvindue er et priseksempel, ikke en personlig
+ladeanbefaling, når bilens behov er ukendt.
 
 Skriv ikke JSON, overskriftsfelter, sensorlister, beregningsdetaljer eller
 samlede omkostningssummer. Undgå gentagelser af status, der allerede vises i
@@ -216,6 +221,193 @@ def _solcast_summary(get_state, now: datetime, horizon_end: datetime) -> dict:
             "slot_count": len(values), "pv_kwh_24h": round(total, 2) if total is not None else None,
             "peak_period": peak, "coverage": coverage,
             "source_statuses": sorted(set(source_qualities))}
+
+
+def heatmap_hourly_prices(get_state, now: datetime, timezone_name: str) -> dict[str, Any]:
+    """Use the same price-source precedence and complete-hour average as the heatmap."""
+    zone = ZoneInfo(timezone_name)
+    local_today = now.astimezone(zone).date()
+    now_utc = now.astimezone(timezone.utc)
+    quarter = timedelta(minutes=15)
+    prices: dict[datetime, tuple[float, bool]] = {}
+
+    def add(rows: Any, forecast: bool) -> None:
+        if not isinstance(rows, (list, tuple)):
+            return
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            start = aware(row.get("start"))
+            value = number(row.get("price"))
+            if start is None or value is None or start.second or start.microsecond or start.minute % 15:
+                continue
+            prices[start.astimezone(timezone.utc)] = (value, forecast)
+
+    forecast_state = get_state("sensor.open_spot_forecast_dk2_price_forecast_ml")
+    if forecast_state is not None and forecast_state.state not in ("unknown", "unavailable"):
+        attrs = forecast_state.attributes
+        if (attrs.get("includes_vat") is True and attrs.get("includes_tariffs") is True
+                and attrs.get("stale") is not True):
+            add(attrs.get("predictions"), True)
+
+    current_state = get_state("sensor.stromligning_current_price_vat")
+    if current_state is not None:
+        add(current_state.attributes.get("prices"), False)
+    tomorrow_state = get_state("binary_sensor.stromligning_tomorrow_available_vat")
+    if tomorrow_state is not None and tomorrow_state.state == "on":
+        add(tomorrow_state.attributes.get("prices"), False)
+
+    days = []
+    for offset in range(3):
+        day = local_today + timedelta(days=offset)
+        day_start = datetime.combine(day, time.min, tzinfo=zone).astimezone(timezone.utc)
+        next_start = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone).astimezone(timezone.utc)
+        groups: dict[int, list[datetime]] = {}
+        stamp = day_start
+        while stamp < next_start:
+            groups.setdefault(stamp.astimezone(zone).hour, []).append(stamp)
+            stamp += quarter
+
+        rows = []
+        expected_future = 0
+        for hour_index in range(24):
+            instants = groups.get(hour_index, [])
+            if not instants:
+                continue
+            if all(item >= now_utc for item in instants):
+                expected_future += 1
+            if any(item < now_utc or item not in prices for item in instants):
+                continue
+            values = [prices[item] for item in instants]
+            average = sum(item[0] for item in values) / len(values)
+            status = "forecast" if any(item[1] for item in values) else "official"
+            start_local = datetime.combine(day, time(hour_index), tzinfo=zone)
+            end_day = day + timedelta(days=1) if hour_index == 23 else day
+            end_hour = 0 if hour_index == 23 else hour_index + 1
+            end_local = datetime.combine(end_day, time(end_hour), tzinfo=zone)
+            rows.append({
+                "hour": hour_index,
+                "start": start_local.isoformat(),
+                "end": end_local.isoformat(),
+                "average_price_dkk_kwh": round(average, 6),
+                "price_status": status,
+            })
+
+        label = ("I dag" if offset == 0 else "I morgen" if offset == 1 else
+                 datetime.combine(day, time(12), tzinfo=zone).strftime("%A"))
+        if offset == 2:
+            label = {
+                "Monday": "Mandag", "Tuesday": "Tirsdag", "Wednesday": "Onsdag",
+                "Thursday": "Torsdag", "Friday": "Fredag", "Saturday": "Lørdag",
+                "Sunday": "Søndag",
+            }.get(label, label)
+        days.append({
+            "date": day.isoformat(), "label": label,
+            "available_future_hours": len(rows), "expected_future_hours": expected_future,
+            "hours": rows,
+        })
+    return {"source": "same_as_dashboard_heatmap", "currency": "DKK/kWh", "days": days}
+
+
+def cheapest_charge_examples(hourly_prices: dict[str, Any], power_kw: float = 11.0) -> dict[str, Any]:
+    """Select cheapest future, contiguous 2h and 4h windows from heatmap hours."""
+    all_hours = []
+    for day in hourly_prices.get("days", []):
+        for row in day.get("hours", []):
+            if isinstance(row, dict):
+                all_hours.append((day.get("date"), row))
+    all_hours.sort(key=lambda item: aware(item[1].get("start")) or datetime.max.replace(tzinfo=timezone.utc))
+    days_out = []
+    for day in hourly_prices.get("days", []):
+        windows = []
+        for duration in (2, 4):
+            candidates = []
+            for index, (start_date, _) in enumerate(all_hours):
+                if start_date != day.get("date"):
+                    continue
+                selected = [item[1] for item in all_hours[index:index + duration]]
+                if len(selected) != duration:
+                    continue
+                starts = [aware(row.get("start")) for row in selected]
+                ends = [aware(row.get("end")) for row in selected]
+                if (any(start is None for start in starts) or any(end is None for end in ends)
+                        or any(end - start != timedelta(hours=1) for start, end in zip(starts, ends))
+                        or any(ends[i] != starts[i + 1] for i in range(len(selected) - 1))):
+                    continue
+                average = sum(row["average_price_dkk_kwh"] for row in selected) / duration
+                status = "forecast" if any(row.get("price_status") == "forecast" for row in selected) else "official"
+                candidates.append({
+                    "duration_hours": duration,
+                    "start": selected[0]["start"], "end": selected[-1]["end"],
+                    "average_price_dkk_kwh": round(average, 6),
+                    "assumed_power_kw": power_kw,
+                    "energy_kwh": round(power_kw * duration, 2),
+                    "estimated_cost_dkk": round(average * power_kw * duration, 2),
+                    "price_status": status,
+                })
+            if candidates:
+                windows.append(min(candidates, key=lambda row: (row["average_price_dkk_kwh"], row["start"])))
+        days_out.append({"date": day.get("date"), "label": day.get("label"), "windows": windows})
+    return {"assumed_power_kw": power_kw, "days": days_out}
+
+
+def build_fallback_analysis_input(get_state, *, now: datetime, timezone_name: str) -> dict[str, Any]:
+    """Build a usable price/solar/current-state snapshot when HSEM diagnostics are missing."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("analysis clock must be timezone aware")
+    horizon_end = now + timedelta(hours=24)
+    measured = {}
+    for entity_id, key in (
+        ("sensor.batteries_state_of_capacity", "battery_soc"),
+        ("sensor.hsem_house_load_power", "house_power"),
+        ("sensor.batteries_charge_discharge_power", "battery_power"),
+        ("sensor.power_meter_active_power", "grid_power"),
+        ("sensor.inverter_input_power", "slave_dc_power"),
+        ("sensor.inverter_input_power_2", "master_dc_power"),
+    ):
+        measured[key] = _entity_value(get_state(entity_id), now)
+    degraded_state = get_state("sensor.hsem_degraded_mode_sensor")
+    applier_state = get_state("sensor.hsem_applier_status_sensor")
+    solcast = _solcast_summary(get_state, now, horizon_end)
+    stromligning = _published_price_summary(get_state, now, horizon_end)
+    open_spot = _open_spot_summary(
+        get_state("sensor.open_spot_forecast_dk2_price_forecast_ml"), now, horizon_end)
+    hourly = heatmap_hourly_prices(get_state, now, timezone_name)
+    quality = ["hsem_plan_unavailable"]
+    if solcast.get("quality") != "forecast":
+        quality.append("solcast_forecast_stale_or_missing")
+    return {
+        "snapshot_version": 1,
+        "generated_at": now.isoformat(),
+        "local_time": now.astimezone(ZoneInfo(timezone_name)).isoformat(),
+        "timezone": timezone_name,
+        "horizon_end": horizon_end.isoformat(),
+        "quality": {"overall": "partial", "issues": quality},
+        "measured": measured,
+        "hsem_status": {
+            "degraded_mode": degraded_state.state if degraded_state is not None else "unknown",
+            "applier": applier_state.state if applier_state is not None else "unknown",
+            "plan_quality": "unavailable",
+        },
+        "forecasts": {
+            "house_kwh_24h": None,
+            "pv_kwh_24h": solcast.get("pv_kwh_24h"),
+            "source": "Solcast; HSEM plan unavailable",
+            "solcast": solcast,
+        },
+        "known_prices": {
+            "currency": "DKK/kWh", "stromligning": stromligning,
+            "open_spot_forecast": open_spot,
+        },
+        "hsem_plan": {
+            "quality": "unavailable", "summary": None, "selected_strategy": None,
+            "charge_windows": [], "discharge_windows": [], "intervals": [],
+            "coverage": {"complete": False}, "energy_totals_complete": {},
+            "energy_totals_kwh": {},
+        },
+        "heatmap_hourly_prices": hourly,
+        "charge_price_examples": cheapest_charge_examples(hourly),
+    }
 
 
 def three_hour_ev_windows(slots: list[dict], published_until: Any, *, now: datetime,
@@ -574,6 +766,7 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
             "open_spot_forecast": open_spot,
         },
         "hsem_plan": {
+            "quality": "available",
             "version": _bounded_text(diagnostic.get("hsem_version"), 40),
             "calculated_at": created.isoformat(),
             "summary": summary,
@@ -594,7 +787,9 @@ def build_analysis_input(diagnostic: dict, get_state, *, now: datetime, timezone
                       "assumption": "3 timer ved 11 kW; ikke personlig uden bilens aktuelle ladeniveau",
                       "windows": ev_windows,
                       "quality": "illustrative_price_window" if ev_windows else "no_complete_published_window"},
+        "heatmap_hourly_prices": heatmap_hourly_prices(get_state, now, timezone_name),
     }
+    analysis["charge_price_examples"] = cheapest_charge_examples(analysis["heatmap_hourly_prices"])
     encoded = json.dumps(analysis, ensure_ascii=False, separators=(",", ":")).encode()
     if len(encoded) > MAX_INPUT_BYTES:
         raise ValueError("compact AEA input exceeds size limit")

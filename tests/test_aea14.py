@@ -16,6 +16,7 @@ def install_home_assistant_stubs():
     class SupportsResponse:
         ONLY = "only"
     core.SupportsResponse = SupportsResponse
+    core.callback = lambda fn: fn
 
     helpers = types.ModuleType("homeassistant.helpers")
     client = types.ModuleType("homeassistant.helpers.aiohttp_client")
@@ -50,7 +51,10 @@ def install_home_assistant_stubs():
 
 install_home_assistant_stubs()
 
-from custom_components.aea_passiv.advisor import build_analysis_input
+from custom_components.aea_passiv.advisor import (
+    build_analysis_input, build_fallback_analysis_input, cheapest_charge_examples,
+    heatmap_hourly_prices,
+)
 from custom_components.aea_passiv.openai_client import OpenAIRequestError, request_analysis
 from custom_components.aea_passiv.advisor_runtime import (
     AdvisorRuntime, BRIEFING_HOURS, briefing_text, compact_briefing_input,
@@ -155,7 +159,58 @@ class BriefingTests(unittest.TestCase):
         self.assertNotIn("estimated_total_cost_dkk", plan)
         self.assertNotIn("facts", compact)
         self.assertNotIn("fact_ids", str(compact))
+        self.assertIn("heatmap_hourly_prices", compact)
+        self.assertIn("charge_price_examples", compact)
         self.assertLess(len(json.dumps(compact, ensure_ascii=False).encode()), 48 * 1024)
+
+    def test_missing_hsem_uses_other_current_data(self):
+        analysis = build_fallback_analysis_input(lambda entity_id: None, now=NOW,
+                                                 timezone_name="Europe/Copenhagen")
+        self.assertEqual(analysis["hsem_plan"]["quality"], "unavailable")
+        self.assertEqual(analysis["quality"]["overall"], "partial")
+        self.assertIn("hsem_plan_unavailable", analysis["quality"]["issues"])
+
+    def test_heatmap_prices_and_charge_windows_use_only_complete_future_hours(self):
+        zone = ZoneInfo("Europe/Copenhagen")
+        now = datetime(2026, 12, 28, 20, 45, tzinfo=UTC)
+        local_start = datetime(2026, 12, 28, 22, 0, tzinfo=zone)
+        rows = []
+        cursor = local_start
+        while cursor < datetime(2026, 12, 30, 4, 0, tzinfo=zone):
+            hour_price = {
+                (2026, 12, 28, 22): 0.10,
+                (2026, 12, 28, 23): 0.20,
+                (2026, 12, 29, 0): 0.30,
+                (2026, 12, 29, 1): 0.40,
+            }.get((cursor.year, cursor.month, cursor.day, cursor.hour), 0.80)
+            if not (cursor.day == 28 and cursor.hour == 23 and cursor.minute == 45):
+                rows.append({"start": cursor.isoformat(), "price": hour_price})
+            cursor += timedelta(minutes=15)
+
+        states = {
+            "sensor.open_spot_forecast_dk2_price_forecast_ml": SimpleNamespace(
+                state="unknown", attributes={}),
+            "sensor.stromligning_current_price_vat": SimpleNamespace(
+                state="2.0", attributes={"prices": rows}),
+            "binary_sensor.stromligning_tomorrow_available_vat": SimpleNamespace(
+                state="off", attributes={}),
+        }
+        hourly = heatmap_hourly_prices(states.get, now, "Europe/Copenhagen")
+        today = hourly["days"][0]
+        today_hours = {row["hour"]: row for row in today["hours"]}
+        self.assertNotIn(21, today_hours)
+        self.assertNotIn(23, today_hours)
+
+        rows.append({"start": datetime(2026, 12, 28, 23, 45, tzinfo=zone).isoformat(), "price": 0.20})
+        hourly = heatmap_hourly_prices(states.get, now, "Europe/Copenhagen")
+        examples = cheapest_charge_examples(hourly)
+        today_examples = examples["days"][0]["windows"]
+        four_hour = next(row for row in today_examples if row["duration_hours"] == 4)
+        self.assertEqual(four_hour["start"], "2026-12-28T22:00:00+01:00")
+        self.assertEqual(four_hour["end"], "2026-12-29T02:00:00+01:00")
+        self.assertEqual(four_hour["price_status"], "official")
+        self.assertAlmostEqual(four_hour["average_price_dkk_kwh"], 0.25, places=6)
+        self.assertAlmostEqual(four_hour["estimated_cost_dkk"], 11.0, places=2)
 
     def test_missing_prices_leave_ev_examples_empty_without_losing_snapshot(self):
         no_prices = diagnostic()
@@ -223,6 +278,69 @@ class BriefingTests(unittest.TestCase):
             self.assertIs(runtime.last_success, previous)
             self.assertEqual(runtime.status, "api_server_error")
             self.assertIn("Seneste briefing", runtime.last_error)
+        asyncio.run(run())
+
+    def test_missing_hsem_does_not_prevent_one_briefing_call(self):
+        async def run():
+            old_utc_now = runtime_module.utc_now
+            old_request = runtime_module.request_analysis
+            runtime_module.utc_now = lambda: NOW
+            calls = []
+            async def request(*args):
+                calls.append(args)
+                return {"text": "Solprognosen er tilgængelig; HSEM-planen mangler lige nu."}
+            runtime_module.request_analysis = request
+            self.addCleanup(setattr, runtime_module, "utc_now", old_utc_now)
+            self.addCleanup(setattr, runtime_module, "request_analysis", old_request)
+            runtime = AdvisorRuntime.__new__(AdvisorRuntime)
+            async def missing_hsem(*args, **kwargs):
+                raise RuntimeError("HSEM diagnostics unavailable")
+            runtime.hass = SimpleNamespace(
+                services=SimpleNamespace(async_call=missing_hsem),
+                states=SimpleNamespace(get=lambda entity_id: None),
+                config=SimpleNamespace(time_zone="Europe/Copenhagen"),
+            )
+            runtime.entry = SimpleNamespace(options={"api_key": "test-key"}, data={})
+            runtime.store = SimpleNamespace(async_save=lambda value: asyncio.sleep(0))
+            runtime.http = FakeSession()
+            runtime.zone = ZoneInfo("Europe/Copenhagen")
+            runtime.solar_history = SimpleNamespace(
+                get=lambda now: asyncio.sleep(0, result={"status": "none", "days": {}}))
+            runtime.last_success = None
+            runtime.status = "ready"
+            runtime.last_error = None
+            runtime.scheduled_attempts = {}
+            runtime.unsubscribers = []
+            runtime.call_lock = asyncio.Lock()
+            await runtime.async_generate("manual")
+            self.assertEqual(len(calls), 1)
+            self.assertIn("heatmap_hourly_prices", calls[0][3])
+            self.assertEqual(runtime.last_success["result"],
+                             "Solprognosen er tilgængelig; HSEM-planen mangler lige nu.")
+        asyncio.run(run())
+
+    def test_runtime_registers_all_five_local_schedule_times(self):
+        async def run():
+            registered = []
+            old_track = runtime_module.async_track_time_change
+            runtime_module.async_track_time_change = lambda hass, callback, **kwargs: (
+                registered.append((callback, kwargs)) or (lambda: None))
+            self.addCleanup(setattr, runtime_module, "async_track_time_change", old_track)
+            services = SimpleNamespace(async_register=lambda *args, **kwargs: None)
+            runtime = AdvisorRuntime.__new__(AdvisorRuntime)
+            runtime.hass = SimpleNamespace(
+                config=SimpleNamespace(time_zone="Europe/Copenhagen"), services=services)
+            runtime.store = SimpleNamespace(async_load=lambda: asyncio.sleep(0, result={}),
+                                            async_save=lambda value: asyncio.sleep(0))
+            runtime.last_success = None
+            runtime.status = "starting"
+            runtime.last_error = None
+            runtime.scheduled_attempts = {}
+            runtime.unsubscribers = []
+            await runtime.async_start()
+            self.assertEqual([call[1]["hour"] for call in registered], [6, 10, 14, 18, 22])
+            self.assertTrue(all(call[1]["minute"] == 0 and call[1]["second"] == 0
+                                for call in registered))
         asyncio.run(run())
 
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.1
+
+- Fix the scheduled briefing callback so all five local update times run on Home Assistant's event loop.
+- Continue with available measurements, Solcast and published prices when HSEM diagnostics or its current plan are unavailable; briefly mark the plan as unavailable in the snapshot.
+- Give the briefing the heatmap's complete future hourly price averages and matching 2h/4h charging examples.
+
 ## 1.4.0
 
 - Replaced schema-driven JSON output and fact-ID validation with a short, natural Danish plain-text briefing.

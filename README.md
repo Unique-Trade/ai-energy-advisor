@@ -8,6 +8,7 @@ AEA is a read-only Home Assistant integration. HSEM remains the only energy cont
 - Sends a compact read-only snapshot of current measurements, solar forecasts, published prices, and HSEM's next 24-hour plan to GPT-6.2 Sol.
 - Shows one short, natural Danish Energibriefing as plain text, with relevant solar production, prices, battery planning, and illustrative EV charging periods.
 - Runs at 06:00, 10:00, 14:00, 18:00, and 22:00 local time. The existing manual refresh button remains available.
+- Uses the same complete future hourly price averages as the dashboard heatmap for concrete price and charging windows; an unavailable HSEM plan does not block a briefing from other available data.
 - Keeps the latest successful briefing and timestamp visible if a later request fails. It makes one API request per scheduled or manual run and does not retry failed calls.
 - Remains advisory only. No HSEM or device control is added.
 
