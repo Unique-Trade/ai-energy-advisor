@@ -26,6 +26,7 @@ class Runtime:
     task: asyncio.Task
     unsubscribe: tuple
     advisor: object | None = None
+    deep_analysis: object | None = None
 
 
 async def setup(hass, entry):

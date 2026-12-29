@@ -12,7 +12,7 @@
     "step": {
       "init": {
         "title": "AEA AI-rådgivning",
-        "description": "AEA sender et kompakt, skrivebeskyttet energisnapshot til GPT-6.2 Sol fem gange dagligt. Seneste briefing bevares, hvis et API-kald fejler. API-nøglen gemmes i denne Home Assistant-config entry og vises aldrig i sensorværdier eller logs.",
+        "description": "AEA sender et kompakt, skrivebeskyttet energisnapshot til GPT-6.2 Sol fem gange dagligt til Energibriefing og én gang dagligt til AI-analyse. Begge har deres egen manuelle knap, og seneste resultat bevares, hvis et API-kald fejler. API-nøglen gemmes i denne Home Assistant-config entry og vises aldrig i sensorværdier eller logs.",
         "data": {
           "api_key": "OpenAI API-nøgle (lad feltet stå tomt for at beholde den nuværende nøgle)",
           "clear_api_key": "Fjern den gemte API-nøgle"

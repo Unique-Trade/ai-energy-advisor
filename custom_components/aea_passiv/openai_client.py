@@ -39,7 +39,9 @@ def _response_text(payload: dict) -> str:
     return result
 
 
-async def request_analysis(session: Any, api_key: str, model: str, analysis_input: dict) -> dict:
+async def request_analysis(session: Any, api_key: str, model: str, analysis_input: dict,
+                           *, instructions: str | None = None,
+                           max_output_tokens: int | None = None) -> dict:
     """Send one request. There is deliberately no retry or schema negotiation."""
     if not isinstance(api_key, str) or not api_key:
         raise OpenAIRequestError("api_key_missing")
@@ -48,10 +50,10 @@ async def request_analysis(session: Any, api_key: str, model: str, analysis_inpu
 
     body = {
         "model": model,
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions or INSTRUCTIONS,
         "input": json.dumps(analysis_input, ensure_ascii=False, separators=(",", ":")),
         "store": False,
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_output_tokens": max_output_tokens or MAX_OUTPUT_TOKENS,
         "reasoning": {"effort": "low"},
     }
     timeout = getattr(session, "aea_timeout", None)

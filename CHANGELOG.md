@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.0
+
+- Add a separate AI-analyse sensor, manual button, dashboard view, and one daily 07:00 local analysis without changing the Energibriefing schedule or output.
+- Build a compact plain-text model input from 24-hour, 7-day, and 30-day Recorder statistics, current system status, and the available HSEM plan/prognosis horizon.
+- Preserve per-period data coverage and unavailable values; calculate future import and battery-cycle estimates only when their inputs are complete. Do not estimate sales revenue without a verified settlement basis.
+- Keep the latest successful deep analysis visible after a request error. Add no retries, schema validation, budget reservation, or HSEM/device controls.
+
 ## 1.4.1
 
 - Fix the scheduled briefing callback so all five local update times run on Home Assistant's event loop.

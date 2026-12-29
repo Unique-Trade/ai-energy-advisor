@@ -1,6 +1,9 @@
 generate_analysis:
   name: Generate energy advice
   description: Build a fresh read-only 24-hour energy snapshot and request one plain-text briefing.
+generate_deep_analysis:
+  name: Generate deep energy analysis
+  description: Build a read-only historic and HSEM snapshot and request one plain-text analysis.
 solar_history:
   name: Read local energy archive
   description: Return verified historic solar forecasts and measured DC production for yesterday and today only. No options, no hardware requests, no writes.

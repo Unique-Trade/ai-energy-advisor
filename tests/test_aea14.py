@@ -233,6 +233,17 @@ class BriefingTests(unittest.TestCase):
             self.assertIn('"x":1', body["input"])
         asyncio.run(run())
 
+    def test_request_analysis_accepts_independent_plain_text_instructions(self):
+        async def run():
+            session = FakeSession()
+            await request_analysis(session, "test-key", "gpt-6.2-sol", {"history": {"days": 7}},
+                                   instructions="Svar i fire korte afsnit.", max_output_tokens=1400)
+            body = session.calls[0][1]["json"]
+            self.assertEqual(body["instructions"], "Svar i fire korte afsnit.")
+            self.assertEqual(body["max_output_tokens"], 1400)
+            self.assertEqual(len(session.calls), 1)
+        asyncio.run(run())
+
     def test_http_failure_does_not_retry(self):
         async def run():
             session = FakeSession(status=503)

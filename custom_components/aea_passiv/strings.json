@@ -12,7 +12,7 @@
     "step": {
       "init": {
         "title": "AEA AI advice",
-        "description": "AEA sends a compact read-only energy snapshot to GPT-6.2 Sol five times daily and keeps the last briefing if an API request fails. The API key is stored in this Home Assistant config entry and is never shown in sensor states or logs.",
+        "description": "AEA sends a compact read-only energy snapshot to GPT-6.2 Sol for five daily briefings and one daily deep analysis, with a manual action for each. The latest result of each kind is kept if a request fails. The API key is stored in this Home Assistant config entry and is never shown in sensor states or logs.",
         "data": {
           "api_key": "OpenAI API key (leave empty to keep the current key)",
           "clear_api_key": "Remove the stored API key"

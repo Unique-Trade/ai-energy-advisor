@@ -10,6 +10,9 @@ AEA is a read-only Home Assistant integration. HSEM remains the only energy cont
 - Runs at 06:00, 10:00, 14:00, 18:00, and 22:00 local time. The existing manual refresh button remains available.
 - Uses the same complete future hourly price averages as the dashboard heatmap for concrete price and charging windows; an unavailable HSEM plan does not block a briefing from other available data.
 - Keeps the latest successful briefing and timestamp visible if a later request fails. It makes one API request per scheduled or manual run and does not retry failed calls.
+- Adds a separate read-only **AI-analyse** view with one daily 07:00 analysis and its own manual button. It compares Recorder totals for the latest hourly 24-hour window, 7 days, and 30 days with the available HSEM plan and forecast horizon.
+- Shows actual Recorder coverage and missing days; the analysis never fills gaps. HSEM plan coverage is reported as available and can be shorter than 48 future hours because the native plan is aligned to the calendar horizon.
+- Uses the same GPT-6.2 Sol Responses API plain-text path. The deep analysis is separate from the five Energibriefing runs and preserves its own latest successful result after an error.
 - Remains advisory only. No HSEM or device control is added.
 
 ## Install with Home Assistant Marketplace
@@ -28,6 +31,6 @@ python -m unittest discover -s tests -v
 
 ## Data handling
 
-AEA requests `hsem.export_diagnostics` with `write_file: false` and reads Home Assistant state/events. The API request sends the compact 24-hour energy snapshot with `store: false`; the API key is used only in the HTTPS authorization header and is not included in the prompt. AEA does not change configuration, historical data, or energy-device state.
+AEA requests `hsem.export_diagnostics` with `write_file: false` and reads Home Assistant state plus read-only Recorder statistics. The API request sends a compact energy snapshot with `store: false`; the API key is used only in the HTTPS authorization header and is not included in the prompt. AEA does not change configuration, historical data, or energy-device state.
 
 The response-only `aea_passiv.solar_history` action reads a fixed local energy archive if present. Historical forecasts are returned only when captured before the target day; missing intervals remain missing. See `CHANGELOG.md` for release history.
