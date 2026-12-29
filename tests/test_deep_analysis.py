@@ -78,6 +78,23 @@ class DeepAnalysisTests(unittest.TestCase):
         self.assertEqual(summary["last_24h"]["metrics"]["solar_dc"]["observed_kwh"], None)
         self.assertEqual(summary["last_30d"]["metrics"]["house_consumption"]["status"], "unavailable")
 
+    def test_two_inverter_dc_sources_have_correct_daily_coverage(self):
+        now = datetime(2026, 12, 29, 22, 0, tzinfo=ZONE)
+        daily = {entity_id: [] for ids in BASE_STATISTICS.values() for entity_id in ids}
+        for day_offset in range(6, 29):
+            stamp = datetime(2026, 12, day_offset, 0, 0, tzinfo=ZONE).astimezone(UTC).isoformat()
+            for entity_id in BASE_STATISTICS["solar_dc"]:
+                daily[entity_id].append({"start": stamp, "change": 1.0})
+        summary = historical_summary({}, daily, now, ZONE)
+        solar_7d = summary["last_7d"]["metrics"]["solar_dc"]
+        solar_30d = summary["last_30d"]["metrics"]["solar_dc"]
+        self.assertEqual(solar_7d["status"], "complete")
+        self.assertEqual(solar_7d["coverage"]["observed_bins"], 14)
+        self.assertEqual(solar_7d["coverage"]["expected_bins"], 14)
+        self.assertEqual(solar_30d["status"], "partial")
+        self.assertEqual(solar_30d["coverage"]["observed_bins"], 46)
+        self.assertEqual(solar_30d["coverage"]["expected_bins"], 60)
+
     def test_hsem_plan_summarizes_available_future_slots_and_only_supported_costs(self):
         now = datetime(2026, 12, 29, 21, 0, tzinfo=UTC)
         slots = []

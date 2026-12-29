@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.1
+
+- Correct Recorder coverage expectations for metrics combined from multiple source statistics, including the two inverter DC totals.
+
 ## 1.5.0
 
 - Add a separate AI-analyse sensor, manual button, dashboard view, and one daily 07:00 local analysis without changing the Energibriefing schedule or output.

@@ -127,7 +127,7 @@ def _metric(statistics, entity_ids, start, end, expected_per_day, zone):
 def _period_metrics(statistics, start, end, zone):
     metrics = {}
     for name, ids in BASE_STATISTICS.items():
-        metrics[name] = _metric(statistics, ids, start, end, 1, zone)
+        metrics[name] = _metric(statistics, ids, start, end, len(ids), zone)
     metrics["house_consumption"] = _metric(
         statistics, HOUSE_PROFILE_STATISTICS, start, end, len(HOUSE_PROFILE_STATISTICS), zone)
     return metrics
@@ -495,7 +495,7 @@ class DeepAnalysisRuntime:
                 "model": MODEL_ID, "reason": reason, "response_id": response.get("response_id"),
                 "usage": response.get("usage", {}), "history_quality": snapshot["overall_data_status"],
                 "plan_quality": snapshot["hsem_plan_and_forecast"].get("plan_quality"),
-                "advisor_version": "1.5.0",
+                "advisor_version": "1.5.1",
             }
             if reason == "scheduled_07":
                 self.scheduled_day = utc_now().astimezone(self.zone).date().isoformat()
